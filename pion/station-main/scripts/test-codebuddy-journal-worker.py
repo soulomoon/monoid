@@ -1,0 +1,112 @@
+#!/usr/bin/env python3
+"""Exercise the private journal worker in isolated processes and directories."""
+
+import base64
+import copy
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+
+def frames(result: subprocess.CompletedProcess[str]) -> list[dict]:
+    return [json.loads(line) for line in result.stdout.splitlines()]
+
+
+def main() -> None:
+    binary = Path(sys.argv[1]).resolve(strict=True)
+    session = "smoke-session"
+    with tempfile.TemporaryDirectory(prefix="codebuddy-worker-") as tmp:
+        root = Path(tmp)
+
+        def worker(directory: Path, payload: str = "") -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                [str(binary), "--internal-codebuddy-journal", str(directory), session],
+                input=payload,
+                text=True,
+                capture_output=True,
+                timeout=30,
+                check=False,
+            )
+
+        if os.name == "nt":
+            directory = root / "unsupported"
+            directory.mkdir()
+            result = worker(directory)
+            assert result.returncode != 0
+            assert frames(result)[0]["op"] == "error"
+            assert not (directory / f"{session}.jsonl").exists()
+            print("CodeBuddy journal worker: Windows locking is unsupported and was refused")
+            return
+
+        import fcntl
+
+        directory = root / "recovery"
+        subprocess.run(
+            [str(binary), "--smoke-codebuddy-journal", str(directory), "seed"],
+            text=True,
+            capture_output=True,
+            timeout=30,
+            check=True,
+        )
+        transcript = directory / f"{session}.jsonl"
+        checkpoint = directory / f".{session}.sf-journal"
+        lock = directory / f".{session}.sf-lock"
+        assert transcript.read_bytes() == b"headAB"
+
+        with lock.open("rb") as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            refused = worker(directory)
+            assert refused.returncode != 0
+            assert "already in use" in frames(refused)[0]["message"]
+            assert transcript.read_bytes() == b"headAB"
+
+        intent = json.loads(checkpoint.read_text())
+        append = copy.deepcopy(intent)
+        append.update(revision="2", runnerOffset="20", pending={
+            "at": "8", "bytes": base64.b64encode(b"XYZ").decode("ascii"),
+        })
+        state = copy.deepcopy(append)
+        state.update(revision="3", runnerOffset="22", pending=None)
+        def encode(value: dict) -> str:
+            return json.dumps(value, ensure_ascii=True, separators=(",", ":")) + "\n"
+        result = worker(directory, encode(append) + encode(state) + encode(append))
+        assert result.returncode != 0
+        received = frames(result)
+        assert [item["op"] for item in received] == ["ready", "committed", "committed", "error"]
+        assert received[0]["journal"]["pending"] is None
+        assert received[0]["journal"]["revision"] == "1"
+        assert received[1]["revision"] == "2" and received[1]["runnerOffset"] == "20"
+        assert received[2]["revision"] == "3" and received[2]["runnerOffset"] == "22"
+        assert "stale" in received[3]["message"]
+        assert transcript.read_bytes() == b"headABCDXYZ"
+        assert json.loads(checkpoint.read_text())["revision"] == "3"
+
+        partial = worker(directory, '{"version":')
+        assert partial.returncode != 0
+        assert [item["op"] for item in frames(partial)] == ["ready", "error"]
+        assert "incomplete" in frames(partial)[1]["message"]
+        assert transcript.read_bytes() == b"headABCDXYZ"
+
+        new_dir = root / "new"
+        new_dir.mkdir()
+        initial = copy.deepcopy(intent)
+        initial.update(transcript=str(new_dir / f"{session}.jsonl"), revision="1", runnerOffset="4", pending={
+            "at": "0", "bytes": base64.b64encode(b"new").decode("ascii"),
+        })
+        created = worker(new_dir, encode(initial))
+        assert created.returncode == 0
+        assert frames(created)[0] == {"op": "ready", "journal": None}
+        assert frames(created)[1]["op"] == "committed"
+        assert (new_dir / f"{session}.jsonl").read_bytes() == b"new"
+        restarted = worker(new_dir)
+        assert restarted.returncode == 0
+        assert frames(restarted)[0]["journal"]["revision"] == "1"
+
+    print("CodeBuddy journal worker: recovery, ordered commits, locking, and refusal passed")
+
+
+if __name__ == "__main__":
+    main()

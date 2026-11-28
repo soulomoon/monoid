@@ -5,7 +5,7 @@ Standalone sibling Pion workspace (`pion.toml`) for the full Pion station binary
 ## Boundaries
 
 - This fork's CodeBuddy driver requires the Node station engine (either reader). The full Pion station is disabled before readiness, including direct invocation, until Node-to-Pion handover can preserve active CodeBuddy sessions. The launcher falls back to Node unless strict engine selection is set.
-- CodeBuddy journal commits require exclusive session ownership and already durable parent directories. Directory sync and atomic checkpoint replacement return unsupported on Windows until durability is verified. The file adapter and smoke harness are not wired into the station.
+- CodeBuddy journal commits require exclusive session ownership and already durable parent directories. Directory sync and atomic checkpoint replacement return unsupported on Windows until durability is verified. The file adapter, worker, and smoke harness are not wired into the station.
 - Keep each CodeBuddy journal lock file after unlock. Node does not take that lock, so handover must also freeze and drain its writer before Pion takes ownership.
 - Reuse `pion/station/TOOLCHAIN` and `pion/station/scripts/ensure-pionc.sh`; never add a second toolchain pin.
 - Keep `pion/station-main/` self-contained on shared packages from `pion/station/packages/`, `pion/rules/packages/`, and `pion/base/packages/base_codec`; do not depend on `pion/client-core/`, `pion/app/`, or UI packages.
@@ -65,3 +65,4 @@ The host authorizes each credential exchange against the current workspace and s
 - `pionc test --json pion/station-main`
 - `bash pion/station-main/scripts/build.sh linux-x64 /tmp/stillfail-station-pion-linux-x64`
 - `python3 pion/station-main/scripts/test-codebuddy-journal.py /tmp/stillfail-station-pion-linux-x64`
+- `python3 pion/station-main/scripts/test-codebuddy-journal-worker.py /tmp/stillfail-station-pion-linux-x64`
