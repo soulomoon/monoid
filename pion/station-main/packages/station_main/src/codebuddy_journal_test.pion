@@ -1,0 +1,197 @@
+import "station_ops"
+import "js_json"
+
+struct CodebuddyTestJournalFs {
+  mut bytes : Bytes
+  mut saved : Option[CodebuddyJournal]
+  mut writes : Int
+  mut fail_store : Bool
+  mut fail_clear : Bool
+  mut fail_sync : Bool
+}
+
+fn CodebuddyTestJournalFs::new(data : String) -> CodebuddyTestJournalFs {
+  CodebuddyTestJournalFs::{ bytes: data.to_bytes(), saved: None, writes: 0, fail_store: false, fail_clear: false, fail_sync: false }
+}
+
+fn CodebuddyTestJournalFs::port(self : CodebuddyTestJournalFs) -> CodebuddyJournalPort {
+  CodebuddyJournalPort::{
+    load: fn() -> Result[Option[CodebuddyJournal], String] { Ok(self.saved) },
+    store: fn(journal : CodebuddyJournal) -> Result[Unit, String] {
+      if self.fail_store || (self.fail_clear && journal.pending is None) { return Err("store failed") }
+      self.saved = Some(journal)
+      Ok(())
+    },
+    read: fn(_path : String, at : Int64, length : Int) -> Result[(Bytes, Int64), String] {
+      let total = self.bytes.length()
+      let start = if at > total.to_int64() { total } else { at.to_int() }
+      let available = total - start
+      let n = if length < available { length } else { available }
+      let out = Bytes::new(n)
+      for i in 0..<n { out[i] = self.bytes[start + i] }
+      Ok((out, total.to_int64()))
+    },
+    write: fn(_path : String, at : Int64, data : Bytes) -> Result[Int64, String] {
+      if at != self.bytes.length().to_int64() { return Err("unexpected write offset") }
+      let out = Bytes::new(self.bytes.length() + data.length())
+      for i in 0..<self.bytes.length() { out[i] = self.bytes[i] }
+      for i in 0..<data.length() { out[self.bytes.length() + i] = data[i] }
+      self.bytes = out
+      self.writes = self.writes + 1
+      Ok(out.length().to_int64())
+    },
+    sync: fn(_path : String) -> Result[Unit, String] {
+      if self.fail_sync { Err("sync failed") } else { Ok(()) }
+    },
+  }
+}
+
+fn codebuddy_test_journal(at : Int64, data : String) -> CodebuddyJournal {
+  CodebuddyJournal::{
+    transcript: "/sessions/s.jsonl",
+    checkpoint: CodebuddyTranscript::new("s", false).checkpoint(),
+    runner_offset: 120L,
+    revision: 1L,
+    pending: Some(CodebuddyPendingAppend::{ at: at, bytes: data.to_bytes() }),
+  }
+}
+
+test "CodeBuddy journal recovers no, partial, and complete writes once" {
+  for initial in ["head", "headAB", "headABCD"] {
+    let fs = CodebuddyTestJournalFs::new(initial)
+    let journal = codebuddy_test_journal(4L, "ABCD")
+    match codebuddy_recover_append(fs.port(), journal) {
+      Ok(done) => {
+        codebuddy_t_expect(done.pending is None, "pending append cleared")
+        codebuddy_t_expect(station_ops::ops_bytes_to_str(fs.bytes) == "headABCD", "exact transcript restored")
+        codebuddy_t_expect(fs.saved is Some(_), "cleared state stored")
+      }
+      Err(e) => panic(e)
+    }
+    let before = fs.writes
+    match fs.saved {
+      Some(done) => {
+        let _ = codebuddy_recover_append(fs.port(), done)
+        codebuddy_t_expect(fs.writes == before, "cleared recovery does not append again")
+      }
+      None => panic("missing checkpoint")
+    }
+  }
+}
+
+test "CodeBuddy journal fails closed on conflict and retries checkpoint failure" {
+  let conflict = CodebuddyTestJournalFs::new("headAX")
+  match codebuddy_recover_append(conflict.port(), codebuddy_test_journal(4L, "ABCD")) {
+    Ok(_) => panic("conflicting transcript must be refused")
+    Err(_) => codebuddy_t_expect(conflict.writes == 0, "conflict is not overwritten")
+  }
+  let fs = CodebuddyTestJournalFs::new("head")
+  fs.fail_store = true
+  match codebuddy_commit_append(fs.port(), codebuddy_test_journal(4L, "ABCD")) {
+    Ok(_) => panic("intent storage failure must be refused")
+    Err(_) => codebuddy_t_expect(fs.writes == 0, "no write before intent")
+  }
+  fs.fail_store = false
+  fs.fail_clear = true
+  match codebuddy_commit_append(fs.port(), codebuddy_test_journal(4L, "ABCD")) {
+    Ok(_) => panic("checkpoint clear failure must be refused")
+    Err(_) => codebuddy_t_expect(fs.saved is Some(_), "intent remains recoverable")
+  }
+  let next = CodebuddyJournal::{ ..codebuddy_test_journal(8L, "x"), revision: 2L }
+  match codebuddy_commit_append(fs.port(), next) {
+    Ok(_) => panic("pending append must be recovered first")
+    Err(_) => codebuddy_t_expect(fs.writes == 1, "pending intent was not overwritten")
+  }
+  fs.fail_clear = false
+  match fs.saved {
+    Some(intent) => match codebuddy_recover_append(fs.port(), intent) {
+      Ok(done) => {
+        codebuddy_t_expect(station_ops::ops_bytes_to_str(fs.bytes) == "headABCD", "retry did not duplicate bytes")
+        let stale = CodebuddyJournal::{ ..done, pending: Some(CodebuddyPendingAppend::{ at: 8L, bytes: "x".to_bytes() }) }
+        match codebuddy_commit_append(fs.port(), stale) {
+          Ok(_) => panic("stale revision must be refused")
+          Err(_) => codebuddy_t_expect(fs.writes == 1, "stale state did not write")
+        }
+      }
+      Err(e) => panic(e)
+    }
+    None => panic("intent missing")
+  }
+}
+
+test "CodeBuddy journal will not acknowledge an unsynced completed append" {
+  let fs = CodebuddyTestJournalFs::new("headABCD")
+  fs.fail_sync = true
+  match codebuddy_recover_append(fs.port(), codebuddy_test_journal(4L, "ABCD")) {
+    Ok(_) => panic("sync failure must be refused")
+    Err(_) => codebuddy_t_expect(fs.saved is None, "pending entry must not be cleared")
+  }
+}
+
+test "CodeBuddy journal stores parser state when a frame emits no lines" {
+  let fs = CodebuddyTestJournalFs::new("head")
+  let state = CodebuddyJournal::{ ..codebuddy_test_journal(4L, "x"), pending: None }
+  match codebuddy_commit_state(fs.port(), state) {
+    Ok(saved) => {
+      codebuddy_t_expect(saved.runner_offset == 120L && fs.writes == 0, "only the checkpoint was stored")
+      let next = CodebuddyJournal::{ ..state, runner_offset: 121L, revision: 2L }
+      match codebuddy_commit_state(fs.port(), next) {
+        Ok(_) => ()
+        Err(e) => panic(e)
+      }
+      match codebuddy_commit_state(fs.port(), state) {
+        Ok(_) => panic("old checkpoint must be refused")
+        Err(_) => ()
+      }
+    }
+    Err(e) => panic(e)
+  }
+}
+
+test "CodeBuddy journal codec preserves checkpoint and rejects foreign or damaged data" {
+  let recorder = CodebuddyTranscript::new("s", false)
+  let _ = recorder.prompt("prompt:1", "hello", 10.0)
+  let chunk = codebuddy_t_json("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"part\\ud800\"}}}}")
+  let _ = recorder.line(chunk, 11.0, codebuddy_t_num)
+  let journal = CodebuddyJournal::{
+    ..codebuddy_test_journal(4L, "ABCD"),
+    checkpoint: recorder.checkpoint(),
+    runner_offset: 9007199254740993L,
+  }
+  let raw = codebuddy_journal_encode(journal, codebuddy_t_num)
+  match codebuddy_journal_decode(raw, "/sessions/s.jsonl", "s") {
+    Ok(decoded) => {
+      codebuddy_t_expect(decoded.runner_offset == 9007199254740993L, "64-bit offset retained")
+      match decoded.pending {
+        Some(p) => codebuddy_t_expect(station_ops::ops_bytes_to_str(p.bytes) == "ABCD", "pending bytes retained")
+        None => panic("pending bytes missing")
+      }
+      let restored = CodebuddyTranscript::restore(decoded.checkpoint)
+      let finish = codebuddy_t_json("{\"jsonrpc\":\"2.0\",\"id\":\"prompt:1\",\"result\":{\"stopReason\":\"end_turn\"}}")
+      let lines = codebuddy_kept_lines(restored.line(finish, 12.0, codebuddy_t_num))
+      codebuddy_t_expect(js_json::stringify_with_num(lines[0], codebuddy_t_num).contains("part\\ud800"), "partial UTF-16 answer retained")
+    }
+    Err(e) => panic(e)
+  }
+  for bad in [
+    raw.replace("\"runnerOffset\":\"9007199254740993\"", "\"runnerOffset\":\"-1\""),
+    raw.replace("\"bytes\":\"QUJDRA==\"", "\"bytes\":\"not-base64!\""),
+    raw.replace("\"owner\":\"prompt:1\"", "\"owner\":42"),
+    raw.replace("\"calls\":[]", "\"calls\":[{}]"),
+    "{broken",
+  ] {
+    codebuddy_t_expect(bad != raw, "corruption fixture must change the journal")
+    match codebuddy_journal_decode(bad, "/sessions/s.jsonl", "s") {
+      Ok(_) => panic("damaged journal must be refused")
+      Err(_) => ()
+    }
+  }
+  match codebuddy_journal_decode(raw, "/other/s.jsonl", "s") {
+    Ok(_) => panic("foreign transcript must be refused")
+    Err(_) => ()
+  }
+  match codebuddy_journal_decode(raw, "/sessions/s.jsonl", "other") {
+    Ok(_) => panic("foreign session must be refused")
+    Err(_) => ()
+  }
+}

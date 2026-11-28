@@ -1,0 +1,348 @@
+// Recovery protocol for a CodeBuddy transcript append and parser checkpoint.
+// The caller must hold the session's single-writer ownership through recovery.
+
+import "base64"
+import "base_codec"
+import "js_json"
+
+pub struct CodebuddyPendingAppend {
+  pub at : Int64
+  pub bytes : Bytes
+}
+
+pub struct CodebuddyJournal {
+  pub transcript : String
+  pub checkpoint : CodebuddyTranscriptCheckpoint
+  pub runner_offset : Int64
+  pub revision : Int64
+  pub pending : Option[CodebuddyPendingAppend]
+}
+
+/// `store` atomically replaces a private checkpoint. `read` returns the
+/// requested bytes and the total file size. `write` writes and syncs all bytes
+/// at an offset and returns the resulting size. A missing new file has size 0.
+pub struct CodebuddyJournalPort {
+  pub load : () -> Result[Option[CodebuddyJournal], String]
+  pub store : (CodebuddyJournal) -> Result[Unit, String]
+  pub read : (String, Int64, Int) -> Result[(Bytes, Int64), String]
+  pub write : (String, Int64, Bytes) -> Result[Int64, String]
+  pub sync : (String) -> Result[Unit, String]
+}
+
+fn codebuddy_jstr(value : String) -> js_json::JValue {
+  js_json::JValue::Str(js_json::utf16_units(value))
+}
+
+fn codebuddy_jobj(fields : Array[(String, js_json::JValue)]) -> js_json::JValue {
+  let out : Array[(Array[Int], js_json::JValue)] = []
+  for i in 0..<fields.length() {
+    let (key, value) = fields[i]
+    out.push((js_json::utf16_units(key), value))
+  }
+  js_json::JValue::Obj(out)
+}
+
+fn codebuddy_journal_string(value : Option[js_json::JValue]) -> Option[String] {
+  match value {
+    Some(js_json::JValue::Str(s)) => Some(js_json::sanitize_str(s))
+    _ => None
+  }
+}
+
+fn codebuddy_journal_nonnegative(value : Option[js_json::JValue]) -> Option[Int64] {
+  let text = match codebuddy_journal_string(value) {
+    Some(s) => s
+    None => return None
+  }
+  match base_codec::parse_int64_str(text) {
+    Some(n) => if n >= 0L && n.to_string() == text { Some(n) } else { None }
+    None => None
+  }
+}
+
+fn codebuddy_journal_nullable_string(value : Option[js_json::JValue]) -> Bool {
+  match value {
+    Some(js_json::JValue::Str(_)) | Some(js_json::JValue::Null) => true
+    _ => false
+  }
+}
+
+fn codebuddy_journal_strings(value : Option[js_json::JValue]) -> Bool {
+  match value {
+    Some(js_json::JValue::Arr(items)) => {
+      for i in 0..<items.length() {
+        match items[i] { js_json::JValue::Str(_) => (), _ => return false }
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+fn codebuddy_journal_live(value : Option[js_json::JValue]) -> Bool {
+  let live = match value {
+    Some(js_json::JValue::Obj(fields)) => js_json::JValue::Obj(fields)
+    _ => return false
+  }
+  if !codebuddy_journal_strings(live.get("open")) || !codebuddy_journal_nullable_string(live.get("said")) ||
+  !codebuddy_journal_nullable_string(live.get("phase")) { return false }
+  match live.get("n") {
+    Some(js_json::JValue::Num(n)) => if !js_json::is_safe_integer(n) || n < 0.0 || n > 2147483647.0 { return false }
+    _ => return false
+  }
+  match live.get("background") {
+    None => ()
+    value => if !codebuddy_journal_strings(value) { return false }
+  }
+  true
+}
+
+fn codebuddy_journal_parser_valid(turn : js_json::JValue, state : js_json::JValue) -> Bool {
+  match (turn.get("busy"), turn.get("aborting")) {
+    (Some(js_json::JValue::Bool(_)), Some(js_json::JValue::Bool(_))) => ()
+    _ => return false
+  }
+  if !codebuddy_journal_nullable_string(turn.get("owner")) || !codebuddy_journal_strings(turn.get("steering")) ||
+  !codebuddy_journal_live(state.get("live")) { return false }
+  match state.get("said") {
+    Some(js_json::JValue::Null) => ()
+    Some(js_json::JValue::Obj(fields)) => {
+      let said = js_json::JValue::Obj(fields)
+      let kind = codebuddy_journal_string(said.get("type"))
+      if (kind != Some("assistant") && kind != Some("thinking")) || codebuddy_journal_string(said.get("text")) is None { return false }
+    }
+    _ => return false
+  }
+  match state.get("calls") {
+    Some(js_json::JValue::Arr(items)) => {
+      for i in 0..<items.length() {
+        match items[i] {
+          js_json::JValue::Arr(pair) => {
+            if pair.length() != 2 { return false }
+            match (pair[0], pair[1]) {
+              (js_json::JValue::Str(_), js_json::JValue::Obj(fields)) => {
+                let call = js_json::JValue::Obj(fields)
+                if codebuddy_journal_string(call.get("name")) is None || call.get("input") is None { return false }
+                match call.get("startedAt") {
+                  None | Some(js_json::JValue::Null) => ()
+                  Some(js_json::JValue::Num(n)) => if !js_json::is_safe_integer(n) || n < 0.0 { return false }
+                  _ => return false
+                }
+              }
+              _ => return false
+            }
+          }
+          _ => return false
+        }
+      }
+    }
+    _ => return false
+  }
+  match state.get("children") {
+    Some(js_json::JValue::Arr(items)) => {
+      for i in 0..<items.length() {
+        match items[i] {
+          js_json::JValue::Arr(pair) => {
+            if pair.length() != 2 { return false }
+            match (pair[0], pair[1]) {
+              (js_json::JValue::Str(_), js_json::JValue::Obj(fields)) => {
+                let child = js_json::JValue::Obj(fields)
+                if !codebuddy_journal_live(child.get("live")) || !codebuddy_journal_nullable_string(child.get("parent")) { return false }
+              }
+              _ => return false
+            }
+          }
+          _ => return false
+        }
+      }
+    }
+    _ => return false
+  }
+  match state.get("loading") { Some(js_json::JValue::Bool(_)) => true, _ => false }
+}
+
+/// Store 64-bit offsets as decimal strings and preserve the parser's UTF-16.
+pub fn codebuddy_journal_encode(journal : CodebuddyJournal, format_number : (Double) -> String) -> String {
+  let pending = match journal.pending {
+    Some(p) => codebuddy_jobj([("at", codebuddy_jstr(p.at.to_string())), ("bytes", codebuddy_jstr(base64::encode(p.bytes)))])
+    None => js_json::JValue::Null
+  }
+  js_json::stringify_with_num(codebuddy_jobj([
+    ("version", codebuddy_jstr("1")),
+    ("transcript", codebuddy_jstr(journal.transcript)),
+    ("runnerOffset", codebuddy_jstr(journal.runner_offset.to_string())),
+    ("revision", codebuddy_jstr(journal.revision.to_string())),
+    ("turn", journal.checkpoint.turn),
+    ("state", journal.checkpoint.state),
+    ("pending", pending),
+  ]), format_number)
+}
+
+/// Refuse malformed or foreign checkpoints instead of silently restoring a
+/// partial parser state or writing to a path supplied by the checkpoint.
+pub fn codebuddy_journal_decode(raw : String, transcript : String, session_id : String) -> Result[CodebuddyJournal, String] {
+  let value = match js_json::parse(raw) {
+    Ok(v) => v
+    Err(_) => return Err("invalid CodeBuddy journal JSON")
+  }
+  if codebuddy_journal_string(value.get("version")) != Some("1") ||
+  codebuddy_journal_string(value.get("transcript")) != Some(transcript) {
+    return Err("invalid CodeBuddy journal identity")
+  }
+  let runner_offset = match codebuddy_journal_nonnegative(value.get("runnerOffset")) {
+    Some(v) => v
+    None => return Err("invalid CodeBuddy runner offset")
+  }
+  let revision = match codebuddy_journal_nonnegative(value.get("revision")) {
+    Some(v) => if v > 0L { v } else { return Err("invalid CodeBuddy journal revision") }
+    None => return Err("invalid CodeBuddy journal revision")
+  }
+  let turn = match value.get("turn") {
+    Some(js_json::JValue::Obj(fields)) => js_json::JValue::Obj(fields)
+    _ => return Err("invalid CodeBuddy turn checkpoint")
+  }
+  let state = match value.get("state") {
+    Some(js_json::JValue::Obj(fields)) => js_json::JValue::Obj(fields)
+    _ => return Err("invalid CodeBuddy parser checkpoint")
+  }
+  if !codebuddy_journal_parser_valid(turn, state) { return Err("invalid CodeBuddy parser checkpoint") }
+  if codebuddy_journal_string(state.get("session")) != Some(session_id) ||
+  codebuddy_journal_string(state.get("saidLast")) is None {
+    return Err("invalid CodeBuddy parser identity")
+  }
+  let pending = match value.get("pending") {
+    Some(js_json::JValue::Null) => None
+    Some(js_json::JValue::Obj(fields)) => {
+      let obj = js_json::JValue::Obj(fields)
+      let at = match codebuddy_journal_nonnegative(obj.get("at")) {
+        Some(v) => v
+        None => return Err("invalid CodeBuddy append offset")
+      }
+      let encoded = match codebuddy_journal_string(obj.get("bytes")) {
+        Some(v) => v
+        None => return Err("invalid CodeBuddy append bytes")
+      }
+      let bytes = match base64::decode(encoded) {
+        Ok(v) => if v.length() > 0 { v } else { return Err("empty CodeBuddy pending append") }
+        Err(_) => return Err("invalid CodeBuddy append bytes")
+      }
+      if base64::encode(bytes) != encoded { return Err("noncanonical CodeBuddy append bytes") }
+      Some(CodebuddyPendingAppend::{ at: at, bytes: bytes })
+    }
+    _ => return Err("invalid CodeBuddy pending append")
+  }
+  Ok(CodebuddyJournal::{
+    transcript: transcript,
+    checkpoint: CodebuddyTranscriptCheckpoint::{ turn: turn, state: state },
+    runner_offset: runner_offset,
+    revision: revision,
+    pending: pending,
+  })
+}
+
+/// Complete an append after any process interruption. Keep the pending entry
+/// until the transcript bytes and the cleared checkpoint are both committed.
+pub fn codebuddy_recover_append(port : CodebuddyJournalPort, journal : CodebuddyJournal) -> Result[CodebuddyJournal, String] {
+  if journal.revision <= 0L || journal.runner_offset < 0L {
+    return Err("invalid CodeBuddy journal state")
+  }
+  let pending = match journal.pending {
+    Some(p) => p
+    None => return Ok(journal)
+  }
+  if pending.at < 0L || journal.runner_offset < 0L {
+    return Err("invalid CodeBuddy journal offset")
+  }
+  let count = pending.bytes.length()
+  if count == 0 { return Err("empty CodeBuddy pending append") }
+  if pending.at > 9223372036854775807L - count.to_int64() {
+    return Err("CodeBuddy journal offset overflow")
+  }
+  let finish = pending.at + count.to_int64()
+  let (existing, size) = match (port.read)(journal.transcript, pending.at, count) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  if size < pending.at || size > finish || existing.length().to_int64() != size - pending.at {
+    return Err("CodeBuddy transcript length changed during recovery")
+  }
+  for i in 0..<existing.length() {
+    if existing[i] != pending.bytes[i] {
+      return Err("CodeBuddy transcript contents changed during recovery")
+    }
+  }
+  if existing.length() < count {
+    let remaining = Bytes::new(count - existing.length())
+    for i in 0..<remaining.length() { remaining[i] = pending.bytes[existing.length() + i] }
+    match (port.write)(journal.transcript, size, remaining) {
+      Ok(after) => if after != finish { return Err("short CodeBuddy transcript write") }
+      Err(e) => return Err(e)
+    }
+  }
+  // A previous process may have written all bytes without syncing them.
+  match (port.sync)(journal.transcript) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  let cleared = CodebuddyJournal::{ ..journal, pending: None }
+  match (port.store)(cleared) {
+    Ok(_) => Ok(cleared)
+    Err(e) => Err(e)
+  }
+}
+
+fn codebuddy_validate_next(port : CodebuddyJournalPort, journal : CodebuddyJournal) -> Result[Unit, String] {
+  let current = match (port.load)() {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  match current {
+    None => if journal.revision != 1L { return Err("invalid initial CodeBuddy journal revision") }
+    Some(previous) => {
+      if previous.pending is Some(_) { return Err("CodeBuddy journal has an unfinished append") }
+      if previous.revision <= 0L || previous.revision == 9223372036854775807L ||
+      previous.transcript != journal.transcript || journal.revision != previous.revision + 1L ||
+      journal.runner_offset < previous.runner_offset {
+        return Err("stale CodeBuddy journal state")
+      }
+    }
+  }
+  if journal.runner_offset < 0L { return Err("invalid CodeBuddy journal offset") }
+  Ok(())
+}
+
+/// Save parser state for an output frame that produced no transcript lines.
+pub fn codebuddy_commit_state(port : CodebuddyJournalPort, journal : CodebuddyJournal) -> Result[CodebuddyJournal, String] {
+  if journal.pending is Some(_) { return Err("CodeBuddy state has a pending append") }
+  match codebuddy_validate_next(port, journal) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  match (port.store)(journal) {
+    Ok(_) => Ok(journal)
+    Err(e) => Err(e)
+  }
+}
+
+/// Persist an intent with the new parser state before touching the transcript.
+/// The caller may ACK runner output only after this returns successfully.
+pub fn codebuddy_commit_append(port : CodebuddyJournalPort, journal : CodebuddyJournal) -> Result[CodebuddyJournal, String] {
+  let pending = match journal.pending {
+    Some(p) => p
+    None => return Err("CodeBuddy append has no pending bytes")
+  }
+  if pending.at < 0L || pending.bytes.length() == 0 { return Err("invalid CodeBuddy pending append") }
+  match codebuddy_validate_next(port, journal) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  let (_, size) = match (port.read)(journal.transcript, pending.at, 0) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  if size != pending.at { return Err("CodeBuddy transcript length changed before append") }
+  match (port.store)(journal) {
+    Ok(_) => codebuddy_recover_append(port, journal)
+    Err(e) => Err(e)
+  }
+}
