@@ -27,9 +27,9 @@ def main() -> None:
 
         if os.name == "nt":
             refused = run("unsupported", "seed", ok=False)
-            assert "checkpoint atomic replacement unsupported" in refused.stderr
-            assert (root / "unsupported" / "smoke-session.jsonl").read_bytes() == b"head"
-            print("CodeBuddy journal: Windows atomic replacement is unsupported and was refused")
+            assert "journal lock failed or unsupported" in refused.stderr
+            assert not (root / "unsupported" / "smoke-session.jsonl").exists()
+            print("CodeBuddy journal: Windows locking is unsupported and was refused")
             return
 
         run("normal", "seed")
@@ -39,6 +39,15 @@ def main() -> None:
             assert stat.S_IMODE(history.stat().st_mode) == 0o600
             assert stat.S_IMODE((root / "normal" / ".smoke-session.sf-journal").stat().st_mode) == 0o600
         run("normal", "seed", ok=False)
+        if os.name != "nt":
+            import fcntl
+
+            lock = root / "normal" / ".smoke-session.sf-lock"
+            with lock.open("rb") as held:
+                fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                refused = run("normal", "recover", ok=False)
+                assert "journal is already in use" in refused.stderr
+                assert history.read_bytes() == b"headAB"
         run("normal", "recover")
         run("normal", "recover")
         assert history.read_bytes() == b"headABCD"
@@ -84,6 +93,21 @@ def main() -> None:
             link.unlink()
             link.symlink_to(victim)
             run("link-checkpoint", "recover", ok=False)
+            assert victim.read_bytes() == b"untouched"
+
+            run("link-lock", "seed")
+            lock = root / "link-lock" / ".smoke-session.sf-lock"
+            lock.unlink()
+            lock.symlink_to(victim)
+            run("link-lock", "recover", ok=False)
+            assert victim.read_bytes() == b"untouched"
+
+            run("hardlink-lock", "seed")
+            lock = root / "hardlink-lock" / ".smoke-session.sf-lock"
+            lock.unlink()
+            victim.chmod(0o600)
+            os.link(victim, lock)
+            run("hardlink-lock", "recover", ok=False)
             assert victim.read_bytes() == b"untouched"
 
     print("CodeBuddy journal: process recovery and file conflict checks passed")

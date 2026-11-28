@@ -695,6 +695,7 @@ int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     assert(sts_replace_atomic_under_nofollow("C:\\tmp", "state", (const uint8_t *)"x", 1, 0600) == -8);
     assert(sts_sync_parent_under_nofollow("C:\\tmp", "state") == -8);
+    assert(sts_flock_try_under_nofollow("C:\\tmp", "lock") == -1);
     test_win_fs_watch();
     test_win_flock();
     test_win_proc_and_pty();
@@ -2063,6 +2064,13 @@ int main(void) {
         assert(sts_replace_atomic_under_nofollow(root_dir, "sub/state", msg2, 6, 0600) == 0);
         assert(sts_sync_parent_under_nofollow(root_dir, "sub/state") == 0);
         assert(sts_replace_atomic_under_nofollow(root_dir, "../escape", msg1, 6, 0600) == -5);
+        int64_t lock1 = sts_flock_try_under_nofollow(root_dir, "sub/lock");
+        assert(lock1 > 0);
+        assert(sts_flock_try_under_nofollow(root_dir, "sub/lock") == 0);
+        assert(sts_flock_unlock(lock1) == 1);
+        int64_t lock2 = sts_flock_try_under_nofollow(root_dir, "sub/lock");
+        assert(lock2 > 0 && sts_flock_unlock(lock2) == 1);
+        assert(sts_flock_try_under_nofollow(root_dir, "../escape") == -1);
         char state_file[320];
         snprintf(state_file, sizeof(state_file), "%s/sub/state", root_dir);
         struct stat state_stat;
@@ -2090,6 +2098,8 @@ int main(void) {
         assert(sts_sync_parent_under_nofollow(root_dir, "sym.txt/leaf") == -5);
         assert(sts_replace_atomic_under_nofollow(root_dir, "sym.txt", msg1, 6, 0600) == -5);
         assert(sts_replace_atomic_under_nofollow(root_dir, "sym.txt/leaf", msg1, 6, 0600) == -5);
+        assert(sts_flock_try_under_nofollow(root_dir, "sym.txt") == -1);
+        assert(sts_flock_try_under_nofollow(root_dir, "sym.txt/leaf") == -1);
         unlink(link_path);
         // FIFO leaf MUST fail immediately via O_NONBLOCK + !S_ISREG without hanging.
         char fifo_path[320];
@@ -2103,6 +2113,9 @@ int main(void) {
         snprintf(sub_dir, sizeof(sub_dir), "%s/sub", root_dir);
         unlink(sub_file);
         unlink(state_file);
+        char lock_file[320];
+        snprintf(lock_file, sizeof(lock_file), "%s/sub/lock", root_dir);
+        unlink(lock_file);
         rmdir(sub_dir);
         rmdir(root_dir);
     }

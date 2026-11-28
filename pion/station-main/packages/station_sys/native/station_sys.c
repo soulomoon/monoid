@@ -3369,6 +3369,12 @@ int32_t sts_sync_parent_under_nofollow(const char *root, const char *rel) {
     return -8;
 }
 
+int64_t sts_flock_try_under_nofollow(const char *root, const char *rel) {
+    (void)root;
+    (void)rel;
+    return -1;
+}
+
 int32_t sts_replace_atomic_under_nofollow(
     const char *root, const char *rel, const uint8_t *data, int64_t len, int32_t mode) {
     (void)root;
@@ -7813,6 +7819,51 @@ int32_t sts_sync_parent_under_nofollow(const char *root, const char *rel) {
     } while (rc < 0 && errno == EINTR);
     int closed = close(dirfd);
     return rc == 0 && closed == 0 ? 0 : -1;
+}
+
+int64_t sts_flock_try_under_nofollow(const char *root, const char *rel) {
+    char leaf[512];
+    int dirfd = sts_open_dir_nofollow_walk(root, rel, 0, leaf, sizeof(leaf));
+    if (dirfd < 0) return -1;
+    int fd = openat(dirfd, leaf, O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);
+    if (fd < 0) { close(dirfd); return -1; }
+    struct stat opened, named;
+    if (fstat(fd, &opened) != 0 || !S_ISREG(opened.st_mode) || opened.st_nlink != 1 ||
+        opened.st_uid != geteuid() || (opened.st_mode & 0077) != 0) {
+        close(fd);
+        close(dirfd);
+        return -1;
+    }
+    int rc;
+    do { rc = flock(fd, LOCK_EX | LOCK_NB); } while (rc != 0 && errno == EINTR);
+    if (rc != 0) {
+        int err = errno;
+        close(fd);
+        close(dirfd);
+        return (err == EWOULDBLOCK || err == EAGAIN) ? 0 : -1;
+    }
+    if (fstatat(dirfd, leaf, &named, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISREG(named.st_mode) ||
+        named.st_nlink != 1 || named.st_dev != opened.st_dev || named.st_ino != opened.st_ino) {
+        flock(fd, LOCK_UN);
+        close(fd);
+        close(dirfd);
+        return -1;
+    }
+    close(dirfd);
+    int *pfd = (int *)malloc(sizeof(*pfd));
+    if (pfd == NULL) {
+        flock(fd, LOCK_UN);
+        close(fd);
+        return -1;
+    }
+    *pfd = fd;
+    int64_t id = ht_insert(STS_HK_FLOCK, pfd);
+    if (id < 0) {
+        flock(fd, LOCK_UN);
+        close(fd);
+        free(pfd);
+    }
+    return id;
 }
 
 int32_t sts_replace_atomic_under_nofollow(

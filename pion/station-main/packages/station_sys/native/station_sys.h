@@ -305,6 +305,9 @@ int32_t sts_create_excl_under_nofollow(const char *root, const char *rel, int32_
 // all parent directories durable first. Returns -5 for an invalid parent path
 // and -8 where directory sync is not yet supported.
 int32_t sts_sync_parent_under_nofollow(const char *root, const char *rel);
+// Hold an advisory lock on a private regular leaf below a trusted root.
+// Do not remove the lock file. Returns 0 when busy and -1 on error.
+int64_t sts_flock_try_under_nofollow(const char *root, const char *rel);
 // Write and sync a private temporary file, then replace a regular leaf under
 // the anchored parent. The caller owns the leaf and must sync the parent.
 int32_t sts_replace_atomic_under_nofollow(
