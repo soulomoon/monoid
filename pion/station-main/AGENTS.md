@@ -7,6 +7,7 @@ Standalone sibling Pion workspace (`pion.toml`) for the full Pion station binary
 - This fork's CodeBuddy driver requires the Node station engine (either reader). The full Pion station is disabled before readiness, including direct invocation, until Node-to-Pion handover can preserve active CodeBuddy sessions. The launcher falls back to Node unless strict engine selection is set.
 - CodeBuddy journal commits require exclusive session ownership and already durable parent directories. Directory sync and atomic checkpoint replacement return unsupported on Windows until durability is verified. The file adapter, worker, and smoke harness are not wired into the station.
 - The CodeBuddy output gate stages parser state and visible events until the matching worker revision is durable; it is not yet wired into the station or its runner acknowledgements.
+- CodeBuddy's stream assembler holds split lines without acknowledging them. Pause reads and retain the rejected frame on backpressure; never skip a failed or oversized line.
 - A CodeBuddy worker releases ownership only after stdout EOF and OS exit have both arrived; a Node snapshot additionally requires the producer to be frozen.
 - Keep each CodeBuddy journal lock file after unlock. Node does not take that lock, so handover must also freeze and drain its writer before Pion takes ownership.
 - A CodeBuddy checkpoint records the expected transcript length. Reject a mismatch. A later Node writer needs an explicit handover before Pion can resume that checkpoint.
