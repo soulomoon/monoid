@@ -3369,6 +3369,16 @@ int32_t sts_sync_parent_under_nofollow(const char *root, const char *rel) {
     return -8;
 }
 
+int32_t sts_replace_atomic_under_nofollow(
+    const char *root, const char *rel, const uint8_t *data, int64_t len, int32_t mode) {
+    (void)root;
+    (void)rel;
+    (void)data;
+    (void)len;
+    (void)mode;
+    return -8;
+}
+
 int32_t sts_create_excl_under_nofollow(const char *root, const char *rel, int32_t mode) {
     (void)mode;
     if (root == NULL || rel == NULL) return -1;
@@ -7803,6 +7813,63 @@ int32_t sts_sync_parent_under_nofollow(const char *root, const char *rel) {
     } while (rc < 0 && errno == EINTR);
     int closed = close(dirfd);
     return rc == 0 && closed == 0 ? 0 : -1;
+}
+
+int32_t sts_replace_atomic_under_nofollow(
+    const char *root, const char *rel, const uint8_t *data, int64_t len, int32_t mode) {
+    if (len < 0 || (data == NULL && len != 0)) return -6;
+    char leaf[512];
+    int dirfd = sts_open_dir_nofollow_walk(root, rel, 0, leaf, sizeof(leaf));
+    if (dirfd < 0) return -5;
+    struct stat st;
+    if (fstatat(dirfd, leaf, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (!S_ISREG(st.st_mode)) {
+            close(dirfd);
+            return -5;
+        }
+    } else if (errno != ENOENT) {
+        close(dirfd);
+        return -1;
+    }
+    static const char hex[] = "0123456789abcdef";
+    char tmp[96];
+    int fd = -1;
+    mode_t permissions = mode >= 0 ? (mode_t)(mode & 0777) : (mode_t)0600;
+    for (int attempt = 0; attempt < 8; attempt++) {
+        uint8_t random[8];
+        if (!sts_random_bytes(random, sizeof(random))) break;
+        char suffix[17];
+        for (int i = 0; i < 8; i++) {
+            suffix[i * 2] = hex[random[i] >> 4];
+            suffix[i * 2 + 1] = hex[random[i] & 15];
+        }
+        suffix[16] = '\0';
+        snprintf(tmp, sizeof(tmp), ".sf-journal-tmp.%ld.%s", (long)getpid(), suffix);
+        fd = openat(dirfd, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, permissions);
+        if (fd >= 0 || errno != EEXIST) break;
+    }
+    if (fd < 0) {
+        close(dirfd);
+        return -1;
+    }
+    int ok = fchmod(fd, permissions) == 0;
+    int64_t offset = 0;
+    while (ok && offset < len) {
+        ssize_t n = write(fd, data + offset, (size_t)(len - offset));
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) { ok = 0; break; }
+        offset += (int64_t)n;
+    }
+    if (ok) {
+        int rc;
+        do { rc = fsync(fd); } while (rc < 0 && errno == EINTR);
+        ok = rc == 0;
+    }
+    if (close(fd) != 0) ok = 0;
+    if (ok) ok = renameat(dirfd, tmp, dirfd, leaf) == 0;
+    if (!ok) (void)unlinkat(dirfd, tmp, 0);
+    if (close(dirfd) != 0) ok = 0;
+    return ok ? 0 : -1;
 }
 
 void *sts_read_under_nofollow(

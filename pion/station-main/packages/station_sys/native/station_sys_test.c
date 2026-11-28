@@ -693,6 +693,8 @@ static void test_win_utimes_now(void) {
 
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
+    assert(sts_replace_atomic_under_nofollow("C:\\tmp", "state", (const uint8_t *)"x", 1, 0600) == -8);
+    assert(sts_sync_parent_under_nofollow("C:\\tmp", "state") == -8);
     test_win_fs_watch();
     test_win_flock();
     test_win_proc_and_pty();
@@ -2057,12 +2059,23 @@ int main(void) {
         assert(sts_sync_parent_under_nofollow(root_dir, "sub/a.txt") == 0);
         assert(sts_sync_parent_under_nofollow(root_dir, "../escape") == -5);
         assert(sts_sync_parent_under_nofollow(root_dir, "missing/a.txt") == -5);
+        assert(sts_replace_atomic_under_nofollow(root_dir, "sub/state", msg1, 6, 0600) == 0);
+        assert(sts_replace_atomic_under_nofollow(root_dir, "sub/state", msg2, 6, 0600) == 0);
+        assert(sts_sync_parent_under_nofollow(root_dir, "sub/state") == 0);
+        assert(sts_replace_atomic_under_nofollow(root_dir, "../escape", msg1, 6, 0600) == -5);
+        char state_file[320];
+        snprintf(state_file, sizeof(state_file), "%s/sub/state", root_dir);
+        struct stat state_stat;
+        assert(stat(state_file, &state_stat) == 0 && (state_stat.st_mode & 0777) == 0600);
         // Same-offset retry and shorter overwrite at offset 0 with truncate_end=1.
         assert(sts_write_under_nofollow(root_dir, "sub/a.txt", msg2, 6, 6, 0600, 1) == 1);
         int64_t rlen = 0, rsz = 0;
         void *rbuf = sts_read_under_nofollow(root_dir, "sub/a.txt", 0, 64, &rlen, &rsz);
         assert(rbuf != NULL && rlen == 12 && rsz == 12);
         assert(memcmp(rbuf, "hello world!", 12) == 0);
+        sts_free(rbuf);
+        rbuf = sts_read_under_nofollow(root_dir, "sub/state", 0, 64, &rlen, &rsz);
+        assert(rbuf != NULL && rlen == 6 && rsz == 6 && memcmp(rbuf, "world!", 6) == 0);
         sts_free(rbuf);
         assert(sts_write_under_nofollow(root_dir, "sub/a.txt", (const uint8_t *)"hi", 2, 0, 0600, 1) == 1);
         rbuf = sts_read_under_nofollow(root_dir, "sub/a.txt", 0, 64, &rlen, &rsz);
@@ -2075,6 +2088,8 @@ int main(void) {
         assert(sts_read_under_nofollow(root_dir, "sym.txt", 0, 16, &rlen, &rsz) == NULL);
         assert(sts_write_under_nofollow(root_dir, "sym.txt", msg1, 6, 0, 0600, 1) == 0);
         assert(sts_sync_parent_under_nofollow(root_dir, "sym.txt/leaf") == -5);
+        assert(sts_replace_atomic_under_nofollow(root_dir, "sym.txt", msg1, 6, 0600) == -5);
+        assert(sts_replace_atomic_under_nofollow(root_dir, "sym.txt/leaf", msg1, 6, 0600) == -5);
         unlink(link_path);
         // FIFO leaf MUST fail immediately via O_NONBLOCK + !S_ISREG without hanging.
         char fifo_path[320];
@@ -2087,6 +2102,7 @@ int main(void) {
         snprintf(sub_file, sizeof(sub_file), "%s/sub/a.txt", root_dir);
         snprintf(sub_dir, sizeof(sub_dir), "%s/sub", root_dir);
         unlink(sub_file);
+        unlink(state_file);
         rmdir(sub_dir);
         rmdir(root_dir);
     }

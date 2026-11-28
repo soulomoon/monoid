@@ -27,17 +27,17 @@ def main() -> None:
 
         if os.name == "nt":
             refused = run("unsupported", "seed", ok=False)
-            assert "directory sync failed or unsupported" in refused.stderr
-            assert (root / "unsupported" / "history.jsonl").read_bytes() == b"head"
-            print("CodeBuddy journal: Windows directory sync is unsupported and was refused")
+            assert "checkpoint atomic replacement unsupported" in refused.stderr
+            assert (root / "unsupported" / "smoke-session.jsonl").read_bytes() == b"head"
+            print("CodeBuddy journal: Windows atomic replacement is unsupported and was refused")
             return
 
         run("normal", "seed")
-        history = root / "normal" / "history.jsonl"
+        history = root / "normal" / "smoke-session.jsonl"
         assert history.read_bytes() == b"headAB"
         if os.name != "nt":
             assert stat.S_IMODE(history.stat().st_mode) == 0o600
-            assert stat.S_IMODE((root / "normal" / "checkpoint.json").stat().st_mode) == 0o600
+            assert stat.S_IMODE((root / "normal" / ".smoke-session.sf-journal").stat().st_mode) == 0o600
         run("normal", "seed", ok=False)
         run("normal", "recover")
         run("normal", "recover")
@@ -45,33 +45,33 @@ def main() -> None:
 
         for name, initial in (("unwritten", b"head"), ("written", b"headABCD")):
             run(name, "seed")
-            path = root / name / "history.jsonl"
+            path = root / name / "smoke-session.jsonl"
             path.write_bytes(initial)
             run(name, "recover")
             assert path.read_bytes() == b"headABCD"
 
         run("conflict", "seed")
-        conflict = root / "conflict" / "history.jsonl"
+        conflict = root / "conflict" / "smoke-session.jsonl"
         conflict.write_bytes(b"headAX")
         run("conflict", "recover", ok=False)
         assert conflict.read_bytes() == b"headAX"
 
         run("corrupt", "seed")
-        checkpoint = root / "corrupt" / "checkpoint.json"
+        checkpoint = root / "corrupt" / ".smoke-session.sf-journal"
         checkpoint.write_bytes(b"{broken")
         run("corrupt", "recover", ok=False)
-        assert (root / "corrupt" / "history.jsonl").read_bytes() == b"headAB"
+        assert (root / "corrupt" / "smoke-session.jsonl").read_bytes() == b"headAB"
         assert checkpoint.read_bytes() == b"{broken"
 
         run("foreign", "seed")
-        foreign = root / "foreign" / "checkpoint.json"
-        foreign.write_bytes((root / "normal" / "checkpoint.json").read_bytes())
+        foreign = root / "foreign" / ".smoke-session.sf-journal"
+        foreign.write_bytes((root / "normal" / ".smoke-session.sf-journal").read_bytes())
         run("foreign", "recover", ok=False)
-        assert (root / "foreign" / "history.jsonl").read_bytes() == b"headAB"
+        assert (root / "foreign" / "smoke-session.jsonl").read_bytes() == b"headAB"
 
         if os.name != "nt":
             run("symlink", "seed")
-            link = root / "symlink" / "history.jsonl"
+            link = root / "symlink" / "smoke-session.jsonl"
             victim = root / "victim"
             victim.write_bytes(b"untouched")
             link.unlink()
@@ -80,7 +80,7 @@ def main() -> None:
             assert victim.read_bytes() == b"untouched"
 
             run("link-checkpoint", "seed")
-            link = root / "link-checkpoint" / "checkpoint.json"
+            link = root / "link-checkpoint" / ".smoke-session.sf-journal"
             link.unlink()
             link.symlink_to(victim)
             run("link-checkpoint", "recover", ok=False)
