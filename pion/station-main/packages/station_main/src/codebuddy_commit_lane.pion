@@ -1,0 +1,142 @@
+// Serial, bounded scheduling for the background transcript writer. This does
+// not perform I/O. The engine guard remains until a worker and handover use it.
+
+import "station_drivers"
+
+pub let CODEBUDDY_COMMIT_LIMIT : Int = 64
+pub let CODEBUDDY_COMMIT_BYTES : Int = 16777216
+
+pub struct CodebuddyCommitWork {
+  pub generation : Int64
+  pub revision : Int64
+  pub runner_offset : Int64
+  pub encoded : String
+  size : Int
+}
+
+pub struct CodebuddyCommitLane {
+  generation : Int64
+  transcript : String
+  session_id : String
+  mut durable_revision : Int64
+  mut durable_offset : Int64
+  mut latest_revision : Int64
+  mut latest_offset : Int64
+  mut queued : Array[CodebuddyCommitWork]
+  mut inflight : Option[CodebuddyCommitWork]
+  mut held_bytes : Int
+  mut failed : Bool
+}
+
+/// Start only after any pending intent has been recovered by the file worker.
+pub fn CodebuddyCommitLane::new(
+  transcript : String,
+  session_id : String,
+  generation : Int64,
+  current : Option[String],
+) -> Result[CodebuddyCommitLane, String] {
+  if transcript.length() == 0 || !station_drivers::is_valid_hermes_session_id(session_id) || generation <= 0L {
+    return Err("invalid CodeBuddy commit lane")
+  }
+  let (durable_revision, durable_offset) = match current {
+    None => (0L, 0L)
+    Some(encoded) => {
+      if encoded.to_bytes().length() > CODEBUDDY_COMMIT_BYTES { return Err("CodeBuddy checkpoint exceeds queue limit") }
+      let journal = match codebuddy_journal_decode(encoded, transcript, session_id) {
+        Ok(j) => j
+        Err(e) => return Err(e)
+      }
+      if journal.pending is Some(_) { return Err("CodeBuddy journal needs recovery") }
+      (journal.revision, journal.runner_offset)
+    }
+  }
+  Ok(CodebuddyCommitLane::{
+    generation: generation,
+    transcript: transcript,
+    session_id: session_id,
+    durable_revision: durable_revision,
+    durable_offset: durable_offset,
+    latest_revision: durable_revision,
+    latest_offset: durable_offset,
+    queued: [],
+    inflight: None,
+    held_bytes: 0,
+    failed: false,
+  })
+}
+
+/// Keep encoded checkpoints rather than parser objects. A full queue asks the
+/// runner reader to pause; it must retry the same checkpoint without ACKing.
+pub fn CodebuddyCommitLane::enqueue(self : CodebuddyCommitLane, encoded : String) -> Result[Unit, String] {
+  if self.failed { return Err("CodeBuddy commit lane failed") }
+  let size = encoded.to_bytes().length()
+  if size == 0 || size > CODEBUDDY_COMMIT_BYTES { return Err("CodeBuddy checkpoint exceeds queue limit") }
+  let active = if self.inflight is Some(_) { 1 } else { 0 }
+  if self.queued.length() + active >= CODEBUDDY_COMMIT_LIMIT || size > CODEBUDDY_COMMIT_BYTES - self.held_bytes {
+    return Err("CodeBuddy commit queue is full")
+  }
+  let journal = match codebuddy_journal_decode(encoded, self.transcript, self.session_id) {
+    Ok(j) => j
+    Err(e) => return Err(e)
+  }
+  if self.latest_revision == 9223372036854775807L || journal.revision != self.latest_revision + 1L ||
+  journal.runner_offset < self.latest_offset {
+    return Err("stale CodeBuddy checkpoint")
+  }
+  self.queued.push(CodebuddyCommitWork::{
+    generation: self.generation,
+    revision: journal.revision,
+    runner_offset: journal.runner_offset,
+    encoded: encoded,
+    size: size,
+  })
+  self.latest_revision = journal.revision
+  self.latest_offset = journal.runner_offset
+  self.held_bytes = self.held_bytes + size
+  Ok(())
+}
+
+/// At most one work item may be in flight for a session.
+pub fn CodebuddyCommitLane::take(self : CodebuddyCommitLane) -> Option[CodebuddyCommitWork] {
+  if self.failed || self.inflight is Some(_) || self.queued.length() == 0 { return None }
+  let first = self.queued[0]
+  let rest : Array[CodebuddyCommitWork] = []
+  for i in 1..<self.queued.length() { rest.push(self.queued[i]) }
+  self.queued = rest
+  self.inflight = Some(first)
+  Some(first)
+}
+
+/// A worker reports success only after it has saved the checkpoint and all
+/// transcript bytes. The returned offset is the furthest output safe to ACK.
+pub fn CodebuddyCommitLane::complete(
+  self : CodebuddyCommitLane,
+  generation : Int64,
+  revision : Int64,
+  result : Result[Unit, String],
+) -> Result[Int64, String] {
+  let work = match self.inflight {
+    Some(w) => w
+    None => return Err("no CodeBuddy commit is in flight")
+  }
+  if work.generation != generation || work.revision != revision { return Err("unexpected CodeBuddy commit completion") }
+  self.inflight = None
+  match result {
+    Err(e) => {
+      self.failed = true
+      self.queued = []
+      self.held_bytes = 0
+      Err(e)
+    }
+    Ok(_) => {
+      self.held_bytes = self.held_bytes - work.size
+      self.durable_revision = work.revision
+      self.durable_offset = work.runner_offset
+      Ok(self.durable_offset)
+    }
+  }
+}
+
+pub fn CodebuddyCommitLane::durable(self : CodebuddyCommitLane) -> (Int64, Int64) {
+  (self.durable_revision, self.durable_offset)
+}
