@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Exercise the actual asynchronous journal worker parent and child."""
 
+import copy
 import json
 import os
 from pathlib import Path
+import select
 import subprocess
 import sys
 import tempfile
@@ -58,7 +60,41 @@ def main() -> None:
         assert rows[2]["type"] == "assistant" and rows[2]["text"] == "saved answer"
         assert rows[3]["status"] == "finished"
         saved = json.loads((root / ".gate-session.sf-journal").read_text())
-        assert saved["pending"] is None and saved["revision"] == "4"
+        assert saved["pending"] is None and saved["delivery"] is None and saved["revision"] == "4"
+        pending = copy.deepcopy(saved)
+        pending.update(
+            revision="5",
+            runnerOffset=str(int(saved["runnerOffset"]) + 6),
+            delivery={"kind": "output", "body": json.dumps(
+                {"events": [], "line": "retry", "input": None, "outcome": None, "time": "5"},
+                separators=(",", ":"),
+            )},
+        )
+        writer = subprocess.Popen(
+            [str(binary), "--internal-codebuddy-journal", str(root), "gate-session"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+        )
+        try:
+            assert writer.stdin is not None and writer.stdout is not None
+            readable, _, _ = select.select([writer.stdout], [], [], 10)
+            assert readable and json.loads(writer.stdout.readline())["op"] == "ready"
+            writer.stdin.write(json.dumps(pending, separators=(",", ":")) + "\n")
+            writer.stdin.flush()
+            readable, _, _ = select.select([writer.stdout], [], [], 10)
+            assert readable and json.loads(writer.stdout.readline())["op"] == "committed"
+            writer.kill()
+            writer.wait(timeout=30)
+        finally:
+            if writer.poll() is None:
+                writer.kill()
+                writer.wait(timeout=30)
+        recovered = subprocess.run(
+            [str(binary), "--smoke-codebuddy-output-recovery", str(root)],
+            text=True, capture_output=True, timeout=30, check=True,
+        )
+        assert "replay and confirmation passed" in recovered.stdout
+        saved = json.loads((root / ".gate-session.sf-journal").read_text())
+        assert saved["revision"] == "5" and saved["delivery"] is None
         exited = subprocess.run(
             [str(binary), "--smoke-codebuddy-output-exit", str(root)],
             text=True,
@@ -71,7 +107,7 @@ def main() -> None:
         assert rows[2]["type"] == "assistant" and rows[2]["text"] == "saved answer"
         assert rows[3]["status"] == "error" and rows[3]["error"]["message"] == "process exited"
         ended = json.loads((root / ".gate-exit.sf-journal").read_text())
-        assert ended["pending"] is None and ended["revision"] == "4" and ended["turn"]["busy"] is False
+        assert ended["pending"] is None and ended["delivery"] is None and ended["revision"] == "4" and ended["turn"]["busy"] is False
     print("CodeBuddy worker process: real parent and child passed")
 
 

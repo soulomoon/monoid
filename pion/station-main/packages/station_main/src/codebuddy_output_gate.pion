@@ -11,6 +11,8 @@ pub struct CodebuddyGateBatch {
   pub events_json : String
   pub source_line : Option[String]
   pub wall_ms : Int64
+  pub delivery : CodebuddyDelivery
+  journal : CodebuddyJournal
   size : Int
 }
 
@@ -23,6 +25,7 @@ pub struct CodebuddyOutputGate {
   mut runner_offset : Int64
   mut transcript_size : Int64
   mut batches : Array[CodebuddyGateBatch]
+  mut awaiting : Option[CodebuddyJournal]
   mut held_bytes : Int
   mut failed : Bool
 }
@@ -52,9 +55,46 @@ pub fn CodebuddyOutputGate::new(
     runner_offset: runner_offset,
     transcript_size: transcript_size,
     batches: [],
+    awaiting: None,
     held_bytes: 0,
     failed: false,
   })
+}
+
+/// Reconstruct the exact unconfirmed delivery after a worker restart. The
+/// receiver replays it idempotently before sending the worker confirmation.
+pub fn CodebuddyOutputGate::recover(journal : CodebuddyJournal, session_id : String, format_number : (Double) -> String) -> Result[(CodebuddyOutputGate, CodebuddyGateBatch), String] {
+  if journal.pending is Some(_) { return Err("CodeBuddy append needs recovery") }
+  let delivery = match journal.delivery { Some(value) => value, None => return Err("CodeBuddy delivery is not pending") }
+  let raw = codebuddy_journal_encode(journal, format_number)
+  if raw.to_bytes().length() > CODEBUDDY_COMMIT_BYTES { return Err("CodeBuddy checkpoint exceeds queue limit") }
+  match codebuddy_journal_decode(raw, journal.transcript, session_id) { Ok(_) => (), Err(e) => return Err(e) }
+  match codebuddy_confirmation_request(journal, format_number) { Ok(_) => (), Err(e) => return Err(e) }
+  let body = match js_json::parse(delivery.body) { Ok(value) => value, Err(_) => return Err("invalid CodeBuddy delivery") }
+  let events = match body.get("events") { Some(value) => js_json::stringify_with_num(value, format_number), None => return Err("invalid CodeBuddy delivery") }
+  let line = match body.get("line") {
+    Some(js_json::JValue::Str(_)) => codebuddy_journal_string(body.get("line"))
+    Some(js_json::JValue::Null) => None
+    _ => return Err("invalid CodeBuddy delivery")
+  }
+  let wall_ms = match codebuddy_journal_nonnegative(body.get("time")) { Some(value) => value, None => return Err("invalid CodeBuddy delivery") }
+  let gate = match CodebuddyOutputGate::new(journal.transcript, session_id, journal.runner_instance, journal.checkpoint, journal.revision, journal.runner_offset, journal.transcript_size) {
+    Ok(value) => value
+    Err(e) => return Err(e)
+  }
+  gate.awaiting = Some(journal)
+  let batch = CodebuddyGateBatch::{
+    revision: journal.revision,
+    runner_offset: journal.runner_offset,
+    kind: delivery.kind,
+    events_json: events,
+    source_line: line,
+    wall_ms: wall_ms,
+    delivery: delivery,
+    journal: journal,
+    size: 0,
+  }
+  Ok((gate, batch))
 }
 
 fn codebuddy_gate_visible(events : Array[js_json::JValue]) -> Array[js_json::JValue] {
@@ -73,6 +113,8 @@ fn CodebuddyOutputGate::submit(
   next_offset : Int64,
   kind : String,
   source_line : Option[String],
+  input : js_json::JValue,
+  outcome : js_json::JValue,
   wall_ms : Int64,
   format_number : (Double) -> String,
   enqueue : (String) -> Result[Unit, String],
@@ -81,7 +123,8 @@ fn CodebuddyOutputGate::submit(
   if self.revision == 9223372036854775807L || next_offset < self.runner_offset {
     return Err("invalid CodeBuddy output position")
   }
-  if self.batches.length() >= CODEBUDDY_COMMIT_LIMIT { return Err("CodeBuddy output queue is full") }
+  // A single pending delivery keeps its application and replay unambiguous.
+  if self.batches.length() != 0 || self.awaiting is Some(_) { return Err("CodeBuddy output queue is full") }
   let lines : Array[js_json::JValue] = []
   let kept = codebuddy_kept_lines(events)
   for i in 0..<kept.length() { lines.push(kept[i]) }
@@ -95,6 +138,12 @@ fn CodebuddyOutputGate::submit(
   }
   let size = self.transcript_size + bytes.length().to_int64()
   let pending = if bytes.length() == 0 { None } else { Some(CodebuddyPendingAppend::{ at: self.transcript_size, bytes: bytes }) }
+  let visible_events = js_json::JValue::Arr(codebuddy_gate_visible(events))
+  let visible = js_json::stringify_with_num(visible_events, format_number)
+  let line_value = match source_line { Some(value) => codebuddy_jstr(value), None => js_json::JValue::Null }
+  let body = codebuddy_jobj([("events", visible_events), ("line", line_value), ("input", input), ("outcome", outcome), ("time", codebuddy_jstr(wall_ms.to_string()))])
+  let delivery = CodebuddyDelivery::{ kind: kind, body: js_json::stringify_with_num(body, format_number) }
+  if !codebuddy_delivery_valid(delivery) { return Err("invalid CodeBuddy delivery") }
   let journal = CodebuddyJournal::{
     transcript: self.transcript,
     checkpoint: parser.checkpoint(),
@@ -104,13 +153,13 @@ fn CodebuddyOutputGate::submit(
     transcript_size: size,
     revision: self.revision + 1L,
     pending: pending,
-    delivery: None,
+    delivery: Some(delivery),
   }
+  match codebuddy_confirmation_request(journal, format_number) { Ok(_) => (), Err(e) => return Err(e) }
   let encoded = codebuddy_journal_encode(journal, format_number)
   if encoded.to_bytes().length() > CODEBUDDY_COMMIT_BYTES {
     return Err("CodeBuddy checkpoint exceeds queue limit")
   }
-  let visible = js_json::stringify_with_num(js_json::JValue::Arr(codebuddy_gate_visible(events)), format_number)
   let source_size = match source_line { Some(value) => value.to_bytes().length(), None => 0 }
   let visible_size = visible.to_bytes().length()
   if source_size > CODEBUDDY_COMMIT_BYTES - visible_size { return Err("CodeBuddy output batch exceeds limit") }
@@ -132,6 +181,8 @@ fn CodebuddyOutputGate::submit(
     events_json: visible,
     source_line: source_line,
     wall_ms: wall_ms,
+    delivery: delivery,
+    journal: CodebuddyJournal::{ ..journal, pending: None },
     size: visible_size + source_size,
   })
   self.held_bytes = self.held_bytes + visible_size + source_size
@@ -156,7 +207,7 @@ pub fn CodebuddyOutputGate::header(
     Ok(value) => value
     Err(e) => return Err(e)
   }
-  self.submit(CodebuddyTranscript::restore(self.parser.checkpoint()), [], [header], self.runner_offset, "header", None, wall_ms, format_number, enqueue)
+  self.submit(CodebuddyTranscript::restore(self.parser.checkpoint()), [], [header], self.runner_offset, "header", None, js_json::JValue::Null, js_json::JValue::Null, wall_ms, format_number, enqueue)
 }
 
 /// Queue a prompt before sending it to the runtime. Its batch is released only
@@ -174,7 +225,8 @@ pub fn CodebuddyOutputGate::prompt(
   if self.parser.busy() { return Err("CodeBuddy turn is already running") }
   let parser = CodebuddyTranscript::restore(self.parser.checkpoint())
   let events = parser.prompt(id, text, wall_ms.to_double())
-  self.submit(parser, events, [], self.runner_offset, "prompt", None, wall_ms, format_number, enqueue)
+  let input = codebuddy_jobj([("id", codebuddy_jstr(id)), ("text", codebuddy_jstr(text)), ("takeover", js_json::JValue::Bool(false))])
+  self.submit(parser, events, [], self.runner_offset, "prompt", None, input, js_json::JValue::Null, wall_ms, format_number, enqueue)
 }
 
 pub fn CodebuddyOutputGate::inject(
@@ -191,7 +243,8 @@ pub fn CodebuddyOutputGate::inject(
   if !self.parser.can_inject() { return Err("CodeBuddy turn cannot receive an injection") }
   let parser = CodebuddyTranscript::restore(self.parser.checkpoint())
   let events = parser.inject(id, take_over, text)
-  self.submit(parser, events, [], self.runner_offset, "inject", None, wall_ms, format_number, enqueue)
+  let input = codebuddy_jobj([("id", codebuddy_jstr(id)), ("text", codebuddy_jstr(text)), ("takeover", js_json::JValue::Bool(take_over))])
+  self.submit(parser, events, [], self.runner_offset, "inject", None, input, js_json::JValue::Null, wall_ms, format_number, enqueue)
 }
 
 /// A process exit can flush partial text even without another stdout line.
@@ -220,7 +273,9 @@ pub fn CodebuddyOutputGate::cut_short(
   }
   let parser = CodebuddyTranscript::restore(self.parser.checkpoint())
   let events = parser.cut_short()
-  self.submit(parser, events, [codebuddy_jobj(fields)], self.runner_offset, "cut-short", None, wall_ms, format_number, enqueue)
+  let message = if outcome == "failed" { match error { Some(value) => codebuddy_jstr(value), None => js_json::JValue::Null } } else { js_json::JValue::Null }
+  let delivery_outcome = codebuddy_jobj([("kind", codebuddy_jstr(outcome)), ("message", message)])
+  self.submit(parser, events, [codebuddy_jobj(fields)], self.runner_offset, "cut-short", None, js_json::JValue::Null, delivery_outcome, wall_ms, format_number, enqueue)
 }
 
 /// Accept one complete stdout line without its newline, at the exact runner
@@ -248,7 +303,7 @@ fn CodebuddyOutputGate::stage_line(
     Ok(message) => parser.line(message, wall_ms.to_double(), format_number)
     Err(_) => []
   }
-  self.submit(parser, events, [], at + line.length().to_int64() + delimiter, "output", Some(text), wall_ms, format_number, enqueue)
+  self.submit(parser, events, [], at + line.length().to_int64() + delimiter, "output", Some(text), js_json::JValue::Null, js_json::JValue::Null, wall_ms, format_number, enqueue)
 }
 
 pub fn CodebuddyOutputGate::line(self : CodebuddyOutputGate, at : Int64, line : Bytes, wall_ms : Int64, format_number : (Double) -> String, enqueue : (String) -> Result[Unit, String]) -> Result[Int64, String] {
@@ -278,17 +333,29 @@ pub fn CodebuddyOutputGate::durable(self : CodebuddyOutputGate, revision : Int64
   for i in 1..<self.batches.length() { rest.push(self.batches[i]) }
   self.batches = rest
   self.held_bytes = self.held_bytes - first.size
+  self.awaiting = Some(first.journal)
   Ok(first)
+}
+
+/// The receiver must apply the batch idempotently before requesting this
+/// confirmation and call this only after the worker confirms persistence.
+pub fn CodebuddyOutputGate::confirmed(self : CodebuddyOutputGate, revision : Int64, offset : Int64) -> Result[Unit, String] {
+  if self.failed { return Err("CodeBuddy output gate has failed") }
+  let saved = match self.awaiting { Some(value) => value, None => return Err("CodeBuddy delivery is not pending") }
+  if saved.revision != revision || saved.runner_offset != offset { self.fail(); return Err("unexpected CodeBuddy delivery confirmation") }
+  self.awaiting = None
+  Ok(())
 }
 
 pub fn CodebuddyOutputGate::fail(self : CodebuddyOutputGate) -> Unit {
   self.failed = true
   self.batches = []
+  self.awaiting = None
   self.held_bytes = 0
 }
 
 pub fn CodebuddyOutputGate::is_idle(self : CodebuddyOutputGate) -> Bool {
-  !self.failed && self.batches.length() == 0
+  !self.failed && self.batches.length() == 0 && self.awaiting is None
 }
 
 /// This state includes queued work and must not be used for handover until
