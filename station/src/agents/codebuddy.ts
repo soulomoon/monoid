@@ -33,8 +33,12 @@ function configuredPath(value: string | undefined, fallback: string, name: strin
 }
 
 type Directories = { userHome: string; config: string };
+const environmentNames = (env: Record<string, string>) => process.platform === "win32"
+  ? Object.fromEntries(Object.entries(env).map(([key, value]) => [key.toUpperCase(), value]))
+  : env;
+const codebuddyProfileEnv = (options: OpenOptions) => environmentNames(expandRoute(profileEnv(options.profile, "codebuddy"), options.route));
 const newSessionDirectories = (options: OpenOptions): Directories => {
-  const env = expandRoute(profileEnv(options.profile, "codebuddy"), options.route);
+  const env = codebuddyProfileEnv(options);
   return {
     userHome: configuredPath(env.HOME, codebuddyUserHome(options.profile.home), "HOME"),
     config: configuredPath(env.CODEBUDDY_CONFIG_DIR, codebuddyConfig(options.profile.home), "CODEBUDDY_CONFIG_DIR"),
@@ -60,8 +64,8 @@ async function sessionDirectories(options: OpenOptions, configured: Directories)
 
 /// Inherit the machine's execution and proxy settings, but not another profile's credentials.
 export async function codebuddyEnv(options: OpenOptions): Promise<Record<string, string>> {
-  const inherited = Object.fromEntries(Object.entries(cleanEnv([])).filter(([key]) => INHERITED.has(key.toUpperCase()) || /^LC_[A-Z_]+$/i.test(key)));
-  const env = keepLocal({ ...inherited, ...expandRoute(profileEnv(options.profile, "codebuddy"), options.route) });
+  const inherited = environmentNames(Object.fromEntries(Object.entries(cleanEnv([])).filter(([key]) => INHERITED.has(key.toUpperCase()) || /^LC_[A-Z_]+$/i.test(key))));
+  const env = environmentNames(keepLocal({ ...inherited, ...codebuddyProfileEnv(options) }));
   const directories = await sessionDirectories(options, newSessionDirectories(options));
   for (const key of Object.keys(env)) {
     if (["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "HOMEDRIVE", "HOMEPATH", "CODEBUDDY_CONFIG_DIR"].includes(key.toUpperCase())) delete env[key];

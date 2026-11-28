@@ -114,6 +114,20 @@ test("profiles do not inherit each other's HOME or Windows account directories",
   for (const key of ["userprofile", "appdata", "localappdata", "homedrive", "homepath"]) assert.equal(first[key], undefined);
 });
 
+test("Windows profile environment overrides inherited names without regard to case", { skip: process.platform !== "win32" }, async () => {
+  const { options, home } = setup();
+  const path = join(home, "profile-bin"), userHome = join(home, "profile-home"), config = join(home, "profile-config");
+  const vars: Record<string, string> = { ...options.profile.env as Record<string, string>, path, home: userHome, codebuddy_config_dir: config, http_proxy: "http://proxy.example", no_proxy: "example.com" };
+  delete vars.PATH;
+  const env = await codebuddyEnv({ ...options, profile: { ...options.profile, env: vars } });
+  assert.deepEqual(Object.keys(env).filter((key) => key.toUpperCase() === "PATH"), ["PATH"]);
+  assert.equal(env.PATH, path);
+  assert.equal(env.HOME, userHome);
+  assert.equal(env.CODEBUDDY_CONFIG_DIR, config);
+  assert.equal(env.NO_PROXY, "example.com,localhost,127.0.0.1,::1");
+  assert.equal(Object.keys(env).length, new Set(Object.keys(env).map((key) => key.toUpperCase())).size);
+});
+
 test("a profile can launch a Node CLI entrypoint without a HOME-dependent wrapper or PATH", async () => {
   const entrypoint = fileURLToPath(new URL("./fake/codebuddy.mjs", import.meta.url));
   const { options, driver, events, dump, home } = setup({ STILLFAIL_CODEBUDDY_ENTRYPOINT: entrypoint, PATH: join(data, "empty-path") });
