@@ -65,7 +65,7 @@ def main() -> None:
 
         intent = json.loads(checkpoint.read_text())
         append = copy.deepcopy(intent)
-        append.update(revision="2", runnerOffset="20", pending={
+        append.update(revision="2", runnerOffset="20", transcriptSize="11", pending={
             "at": "8", "bytes": base64.b64encode(b"XYZ").decode("ascii"),
         })
         state = copy.deepcopy(append)
@@ -78,6 +78,7 @@ def main() -> None:
         assert [item["op"] for item in received] == ["ready", "committed", "committed", "error"]
         assert received[0]["journal"]["pending"] is None
         assert received[0]["journal"]["revision"] == "1"
+        assert received[0]["transcriptSize"] == "8"
         assert received[1]["revision"] == "2" and received[1]["runnerOffset"] == "20"
         assert received[2]["revision"] == "3" and received[2]["runnerOffset"] == "22"
         assert "stale" in received[3]["message"]
@@ -93,17 +94,32 @@ def main() -> None:
         new_dir = root / "new"
         new_dir.mkdir()
         initial = copy.deepcopy(intent)
-        initial.update(transcript=str(new_dir / f"{session}.jsonl"), revision="1", runnerOffset="4", pending={
+        initial.update(transcript=str(new_dir / f"{session}.jsonl"), revision="1", runnerOffset="4", transcriptSize="3", pending={
             "at": "0", "bytes": base64.b64encode(b"new").decode("ascii"),
         })
         created = worker(new_dir, encode(initial))
         assert created.returncode == 0
-        assert frames(created)[0] == {"op": "ready", "journal": None}
+        assert frames(created)[0] == {"op": "ready", "journal": None, "transcriptSize": "0"}
         assert frames(created)[1]["op"] == "committed"
         assert (new_dir / f"{session}.jsonl").read_bytes() == b"new"
         restarted = worker(new_dir)
         assert restarted.returncode == 0
         assert frames(restarted)[0]["journal"]["revision"] == "1"
+        assert frames(restarted)[0]["transcriptSize"] == "3"
+
+        existing_dir = root / "existing"
+        existing_dir.mkdir()
+        existing_file = existing_dir / f"{session}.jsonl"
+        existing_file.write_bytes(b"existing")
+        adopted = copy.deepcopy(intent)
+        adopted.update(transcript=str(existing_file), revision="1", runnerOffset="4", transcriptSize="12", pending={
+            "at": "8", "bytes": base64.b64encode(b"more").decode("ascii"),
+        })
+        adopted_result = worker(existing_dir, encode(adopted))
+        assert adopted_result.returncode == 0
+        assert frames(adopted_result)[0] == {"op": "ready", "journal": None, "transcriptSize": "8"}
+        assert frames(adopted_result)[1]["op"] == "committed"
+        assert existing_file.read_bytes() == b"existingmore"
 
     print("CodeBuddy journal worker: recovery, ordered commits, locking, and refusal passed")
 

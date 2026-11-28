@@ -52,6 +52,14 @@ def main() -> None:
         run("normal", "recover")
         assert history.read_bytes() == b"headABCD"
 
+        for name, changed in (("appended", b"headABCD!"), ("truncated", b"headABC")):
+            run(name, "seed")
+            run(name, "recover")
+            changed_history = root / name / "smoke-session.jsonl"
+            changed_history.write_bytes(changed)
+            run(name, "recover", ok=False)
+            assert changed_history.read_bytes() == changed
+
         for name, initial in (("unwritten", b"head"), ("written", b"headABCD")):
             run(name, "seed")
             path = root / name / "smoke-session.jsonl"
