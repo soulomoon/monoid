@@ -66,3 +66,4 @@ The host authorizes each credential exchange against the current workspace and s
 - `bash pion/station-main/scripts/build.sh linux-x64 /tmp/stillfail-station-pion-linux-x64`
 - `python3 pion/station-main/scripts/test-codebuddy-journal.py /tmp/stillfail-station-pion-linux-x64`
 - `python3 pion/station-main/scripts/test-codebuddy-journal-worker.py /tmp/stillfail-station-pion-linux-x64`
+- `python3 pion/station-main/scripts/test-codebuddy-worker-process.py /tmp/stillfail-station-pion-linux-x64`

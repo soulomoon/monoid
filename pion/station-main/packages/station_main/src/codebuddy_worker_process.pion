@@ -1,0 +1,197 @@
+// Non-blocking parent for one private journal worker. The full station does
+// not use it until runner ACK and handover ownership are connected.
+import "host_shim"
+import "js_json"
+import "nodepath"
+import "station_sys"
+
+pub enum CodebuddyWorkerProcessEvent {
+  Ready(Option[String])
+  Durable(Int64)
+  Failed(String)
+  Exited(Bool)
+}
+
+pub struct CodebuddyWorkerProcess {
+  event_id : Int64
+  generation : Int64
+  child : station_sys::ChildProcess
+  control : CodebuddyWorkerControl
+  reader : host_shim::LineReader
+  mut closing : Bool
+  mut failed : Bool
+  mut exited : Bool
+}
+
+pub fn CodebuddyWorkerProcess::start(
+  executable : String,
+  root : String,
+  session_id : String,
+  sep : String,
+  event_id : Int64,
+  generation : Int64,
+) -> Result[CodebuddyWorkerProcess, String] {
+  if event_id <= 0L || !nodepath::is_absolute(sep, executable) {
+    return Err("invalid CodeBuddy worker executable")
+  }
+  let executable_bytes = executable.to_bytes()
+  for i in 0..<executable_bytes.length() {
+    if executable_bytes[i].to_int() == 0 { return Err("invalid CodeBuddy worker executable") }
+  }
+  let loc = match codebuddy_journal_location(root, session_id, sep) {
+    Ok(value) => value
+    Err(e) => return Err(e)
+  }
+  let control = match CodebuddyWorkerControl::new(loc.transcript, session_id, generation) {
+    Ok(value) => value
+    Err(e) => return Err(e)
+  }
+  let opts = station_sys::SpawnOptions::{
+    program: executable,
+    args: ["--internal-codebuddy-journal", root, session_id],
+    env: Some([]),
+    cwd: root,
+    new_pgid: false,
+    strip_malloc_space_efficient: true,
+    pipe_stdin: true,
+    pipe_stdout: true,
+    pipe_stderr: true,
+  }
+  let child = match station_sys::proc_spawn(event_id, opts) {
+    Ok(value) => value
+    Err(_) => return Err("CodeBuddy worker could not start")
+  }
+  Ok(CodebuddyWorkerProcess::{
+    event_id: event_id,
+    generation: generation,
+    child: child,
+    control: control,
+    reader: host_shim::LineReader::new(max_bytes=CODEBUDDY_COMMIT_BYTES + 32),
+    closing: false,
+    failed: false,
+    exited: false,
+  })
+}
+
+fn CodebuddyWorkerProcess::fail(self : CodebuddyWorkerProcess, message : String) -> Option[CodebuddyWorkerProcessEvent] {
+  if self.failed || self.exited { return None }
+  self.failed = true
+  self.control.fail()
+  let _ = self.child.kill(station_sys::SIG_KILL, false)
+  Some(CodebuddyWorkerProcessEvent::Failed(message))
+}
+
+/// Abort without acknowledging more output. Continue to wait for `Exited`.
+pub fn CodebuddyWorkerProcess::abort(self : CodebuddyWorkerProcess) -> Unit {
+  let _ = self.fail("CodeBuddy worker stopped")
+}
+
+fn CodebuddyWorkerProcess::send_next(self : CodebuddyWorkerProcess) -> Result[Unit, String] {
+  if self.failed || self.exited || self.closing { return Err("CodeBuddy worker is not writable") }
+  match self.control.take() {
+    None => Ok(())
+    Some(work) => if self.child.write_stdin((work.encoded + "\n").to_bytes()) {
+      Ok(())
+    } else {
+      let _ = self.fail("CodeBuddy worker input failed")
+      Err("CodeBuddy worker input failed")
+    }
+  }
+}
+
+/// A full queue returns an error so the caller can pause runner reads.
+pub fn CodebuddyWorkerProcess::enqueue(self : CodebuddyWorkerProcess, encoded : String) -> Result[Unit, String] {
+  if self.failed || self.exited || self.closing { return Err("CodeBuddy worker is not writable") }
+  match self.control.enqueue(encoded) {
+    Ok(_) => self.send_next()
+    Err(e) => Err(e)
+  }
+}
+
+/// Close input only when every queued checkpoint is durable. `Exited` is the
+/// release barrier: stdout EOF alone does not prove the child has stopped.
+pub fn CodebuddyWorkerProcess::close_when_idle(self : CodebuddyWorkerProcess) -> Result[Unit, String] {
+  if self.failed || self.exited || self.closing || !self.control.is_idle() {
+    return Err("CodeBuddy worker is not idle")
+  }
+  if !self.child.close_stdin() {
+    let _ = self.fail("CodeBuddy worker input close failed")
+    return Err("CodeBuddy worker input close failed")
+  }
+  self.closing = true
+  Ok(())
+}
+
+pub fn CodebuddyWorkerProcess::can_handover(self : CodebuddyWorkerProcess, journal : CodebuddyJournal) -> Bool {
+  self.closing && self.exited && !self.failed && self.control.can_handover(journal)
+}
+
+/// Handle only events for this worker. Failure stops the queue and kills the
+/// child, but the caller must wait for the OS exit event before replacement.
+pub fn CodebuddyWorkerProcess::on_sys_event(
+  self : CodebuddyWorkerProcess,
+  event_id : Int64,
+  event : station_sys::SysEvent,
+) -> Array[CodebuddyWorkerProcessEvent] {
+  let out : Array[CodebuddyWorkerProcessEvent] = []
+  if event_id != self.event_id || self.exited { return out }
+  match event {
+    station_sys::SysEvent::ProcStdout(chunk) => {
+      if self.failed { return out }
+      let lines = self.reader.push(chunk)
+      for i in 0..<lines.length() {
+        if self.failed { break }
+        match lines[i] {
+          host_shim::LineItem::TooLong(_) => match self.fail("CodeBuddy worker reply too large") {
+            Some(value) => out.push(value)
+            None => ()
+          }
+          host_shim::LineItem::Line(line) => {
+            match self.control.on_line(self.generation, line, js_json::num_text) {
+              Ok(CodebuddyWorkerEvent::Ready(current)) => out.push(CodebuddyWorkerProcessEvent::Ready(current))
+              Ok(CodebuddyWorkerEvent::Acknowledged(offset)) => {
+                out.push(CodebuddyWorkerProcessEvent::Durable(offset))
+                match self.send_next() {
+                  Ok(_) => ()
+                  Err(e) => out.push(CodebuddyWorkerProcessEvent::Failed(e))
+                }
+              }
+              Err(e) => match self.fail(e) {
+                Some(value) => out.push(value)
+                None => ()
+              }
+            }
+          }
+        }
+      }
+    }
+    station_sys::SysEvent::ProcStdoutEof => {
+      let incomplete = self.reader.flush() is Some(_)
+      if !self.closing || incomplete {
+        match self.fail("CodeBuddy worker output ended unexpectedly") {
+          Some(value) => out.push(value)
+          None => ()
+        }
+      }
+    }
+    station_sys::SysEvent::ProcExit(status) => {
+      let clean = self.closing && !self.failed && status.code == 0 && status.signal == 0
+      if !clean {
+        match self.fail("CodeBuddy worker exited unexpectedly") {
+          Some(value) => out.push(value)
+          None => ()
+        }
+      }
+      let closed = self.child.close()
+      if !closed && !self.failed {
+        self.failed = true
+        self.control.fail()
+        out.push(CodebuddyWorkerProcessEvent::Failed("CodeBuddy worker handle close failed"))
+      }
+      self.exited = true
+      out.push(CodebuddyWorkerProcessEvent::Exited(clean && closed))
+    }
+    _ => ()
+  }
+  out
+}
