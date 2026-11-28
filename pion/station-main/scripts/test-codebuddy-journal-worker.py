@@ -9,6 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 
 
 def frames(result: subprocess.CompletedProcess[str]) -> list[dict]:
@@ -128,6 +129,43 @@ def main() -> None:
         assert frames(adopted_result)[0] == {"op": "ready", "journal": None, "transcriptSize": "8"}
         assert frames(adopted_result)[1]["op"] == "committed"
         assert existing_file.read_bytes() == b"existingmore"
+
+        transition_dir = root / "transition"
+        transition_dir.mkdir()
+        predecessor = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE)
+        try:
+            started = time.time_ns() // 1_000_000
+            old_instance = f"codebuddy-runner:{predecessor.pid}:{started}"
+            new_instance = f"codebuddy-runner:{os.getpid()}:{started + 1}"
+            initial = copy.deepcopy(intent)
+            initial.update(transcript=str(transition_dir / f"{session}.jsonl"), runnerInstance=old_instance,
+                           revision="1", runnerOffset="17", transcriptSize="3", pending={
+                               "at": "0", "bytes": base64.b64encode(b"new").decode("ascii"),
+                           })
+            assert worker(transition_dir, encode(initial)).returncode == 0
+            command = [str(binary), "--internal-codebuddy-rebind", str(transition_dir), session,
+                       old_instance, "1", new_instance]
+            active = subprocess.run(command, text=True, capture_output=True, timeout=30, check=False)
+            assert active.returncode != 0 and "not confirmed stopped" in frames(active)[0]["message"]
+            assert predecessor.stdin is not None
+            predecessor.stdin.close()
+            predecessor.wait(timeout=30)
+            rebound = subprocess.run(command, text=True, capture_output=True, timeout=30, check=True)
+            saved = frames(rebound)[0]["journal"]
+            assert saved["runnerInstance"] == new_instance and saved["revision"] == "2"
+            assert saved["previousRunner"] == old_instance
+            assert saved["runnerOffset"] == "0" and saved["transcriptSize"] == "3"
+            retried = subprocess.run(command, text=True, capture_output=True, timeout=30, check=True)
+            assert frames(retried)[0]["journal"] == saved
+            forged_old = f"other-runner:{predecessor.pid}:{started}"
+            forged = subprocess.run([str(binary), "--internal-codebuddy-rebind", str(transition_dir), session,
+                                     forged_old, "1", new_instance], text=True, capture_output=True, timeout=30, check=False)
+            assert forged.returncode != 0 and "stale" in frames(forged)[0]["message"]
+            assert (transition_dir / f"{session}.jsonl").read_bytes() == b"new"
+        finally:
+            if predecessor.poll() is None:
+                predecessor.kill()
+                predecessor.wait(timeout=30)
 
     print("CodeBuddy journal worker: recovery, ordered commits, locking, and refusal passed")
 
