@@ -9,6 +9,7 @@ Standalone sibling Pion workspace (`pion.toml`) for the full Pion station binary
 - The CodeBuddy output gate stages parser state and visible events until the matching worker revision is durable; it is not yet wired into the station or its runner acknowledgements.
 - Keep each CodeBuddy journal lock file after unlock. Node does not take that lock, so handover must also freeze and drain its writer before Pion takes ownership.
 - A CodeBuddy checkpoint records the expected transcript length. Reject a mismatch. A later Node writer needs an explicit handover before Pion can resume that checkpoint.
+- A CodeBuddy checkpoint's runner offset belongs to its recorded runner ID, PID, and start time. Reject another instance until an explicit, durable transition after the previous writer and runner have stopped.
 - Reuse `pion/station/TOOLCHAIN` and `pion/station/scripts/ensure-pionc.sh`; never add a second toolchain pin.
 - Keep `pion/station-main/` self-contained on shared packages from `pion/station/packages/`, `pion/rules/packages/`, and `pion/base/packages/base_codec`; do not depend on `pion/client-core/`, `pion/app/`, or UI packages.
 - Do not advertise any role or CLI command in `stillfail-station-pion --version` (`roles:` / `commands:`) until its implementation and verification gates have landed.

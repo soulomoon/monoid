@@ -85,6 +85,14 @@ def main() -> None:
         assert transcript.read_bytes() == b"headABCDXYZ"
         assert json.loads(checkpoint.read_text())["revision"] == "3"
 
+        for foreign_instance in ("codebuddy-runner:124:456", "codebuddy-runner:123:457"):
+            changed = copy.deepcopy(state)
+            changed.update(revision="4", runnerOffset="23", runnerInstance=foreign_instance)
+            refused = worker(directory, encode(changed))
+            assert refused.returncode != 0 and [item["op"] for item in frames(refused)] == ["ready", "error"]
+            assert transcript.read_bytes() == b"headABCDXYZ"
+            assert json.loads(checkpoint.read_text())["runnerInstance"] == "codebuddy-runner:123:456"
+
         partial = worker(directory, '{"version":')
         assert partial.returncode != 0
         assert [item["op"] for item in frames(partial)] == ["ready", "error"]
