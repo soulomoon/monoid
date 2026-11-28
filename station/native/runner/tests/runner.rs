@@ -667,7 +667,7 @@ fn tracked_input_is_written_once_across_reconnects() {
     let mut first = runner.connect();
     first.send(json!({"op": "attach"}));
     first.send(json!({"op": "write_once_info"}));
-    assert_eq!(first.recv().unwrap(), json!({"op": "writeOnceInfo", "version": 1}));
+    assert_eq!(first.recv().unwrap(), json!({"op": "writeOnceInfo", "version": 2}));
     for seq in [json!("0"), json!("01"), json!(1), json!("9223372036854775808")] {
         first.send(json!({"op": "write_once", "seq": seq, "data": B64.encode(b"ignored\n")}));
         assert_eq!(first.recv().unwrap()["op"], "error");
@@ -678,7 +678,10 @@ fn tracked_input_is_written_once_across_reconnects() {
 
     let mut second = runner.connect();
     second.send(json!({"op": "attach"}));
-    assert_eq!(second.recv().unwrap(), json!({"op": "writeResult", "seq": "11", "ok": true}));
+    second.send(json!({"op": "write_release", "seq": "11"}));
+    assert_eq!(second.recv().unwrap()["op"], "error");
+    second.send(json!({"op": "write_once", "seq": "11", "data": B64.encode(b"other\n")}));
+    assert_eq!(second.recv().unwrap()["op"], "error");
     second.send(json!({"op": "write_once", "seq": "11", "data": B64.encode(b"first\n")}));
     assert_eq!(second.recv().unwrap(), json!({"op": "writeResult", "seq": "11", "ok": true}));
     second.send(json!({"op": "write_once", "seq": "11", "data": B64.encode(b"other\n")}));
@@ -791,6 +794,7 @@ fn a_partly_written_input_stays_failed_after_agent_exit() {
     first.leave();
     let mut second = runner.connect();
     second.send(json!({"op": "attach"}));
+    second.send(json!({"op": "write_once", "seq": "5", "data": data}));
     let (mut failed_again, mut exit_again) = (false, false);
     while !failed_again || !exit_again {
         let message = second.recv().expect("runner closed before replay");

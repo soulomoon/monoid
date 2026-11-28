@@ -316,7 +316,7 @@ fn tracked_input_is_written_once_across_reconnects() {
     let mut first = runner.connect();
     first.send(json!({"op": "attach"}));
     first.send(json!({"op": "write_once_info"}));
-    assert_eq!(first.recv().unwrap(), json!({"op": "writeOnceInfo", "version": 1}));
+    assert_eq!(first.recv().unwrap(), json!({"op": "writeOnceInfo", "version": 2}));
     first.send(json!({"op": "write_once", "seq": "11", "data": B64.encode(b"first\r\n")}));
     let (mut at, mut got) = ([0, 0], [vec![], vec![]]);
     let mut confirmed = false;
@@ -337,7 +337,10 @@ fn tracked_input_is_written_once_across_reconnects() {
 
     let mut second = runner.connect();
     second.send(json!({"op": "attach"}));
-    assert_eq!(second.recv().unwrap(), json!({"op": "writeResult", "seq": "11", "ok": true}));
+    second.send(json!({"op": "write_release", "seq": "11"}));
+    assert_eq!(second.recv().unwrap()["op"], "error");
+    second.send(json!({"op": "write_once", "seq": "11", "data": B64.encode(b"other\r\n")}));
+    assert_eq!(second.recv().unwrap()["op"], "error");
     second.send(json!({"op": "write_once", "seq": "11", "data": B64.encode(b"first\r\n")}));
     assert_eq!(second.recv().unwrap(), json!({"op": "writeResult", "seq": "11", "ok": true}));
     second.send(json!({"op": "write_once", "seq": "12", "data": B64.encode(b"second\r\n")}));

@@ -130,6 +130,7 @@ struct OnceWrite {
     data: Arc<Vec<u8>>,
     result: OnceResult,
     released: bool,
+    verified_conn: u64,
 }
 
 /// A terminal's side of its pseudo-terminal, which it is resized by, and its screen (src/ghostty.rs) with how much of
@@ -703,7 +704,8 @@ fn handle(shared: &Shared, conn: u64, line: &[u8]) -> Result<Next, String> {
                 return Ok(Next::Leave);
             }
             st.epoch += 1;
-            st.push = Some(Push { epoch: st.epoch, at: st.acked, keep: st.keep, exit_sent: false, said: false, once_wanted: 1, once_sent: 0 });
+            // A reconnect gets a tracked result only after it resends the same bytes.
+            st.push = Some(Push { epoch: st.epoch, at: st.acked, keep: st.keep, exit_sent: false, said: false, once_wanted: 0, once_sent: 0 });
             // A station that attaches wants it again.
             st.done = false;
             shared.changed.notify_all();
@@ -755,7 +757,7 @@ fn handle(shared: &Shared, conn: u64, line: &[u8]) -> Result<Next, String> {
             if shared.lock().conn != conn {
                 return Ok(Next::Leave);
             }
-            return Ok(Next::Reply(json!({"op": "writeOnceInfo", "version": 1})));
+            return Ok(Next::Reply(json!({"op": "writeOnceInfo", "version": 2})));
         }
         "write_once" => {
             let seq = once_sequence(&message)?;
@@ -780,7 +782,11 @@ fn handle(shared: &Shared, conn: u64, line: &[u8]) -> Result<Next, String> {
                     if bytes.as_slice() != last.data.as_slice() {
                         return Err("write_once: sequence has different data".into());
                     }
-                    if last.released {
+                    let released = last.released;
+                    if let Some(last) = st.once.as_mut() {
+                        last.verified_conn = conn;
+                    }
+                    if released {
                         return Ok(Next::Reply(json!({"op": "writeReleased", "seq": seq.to_string()})));
                     }
                     if let Some(push) = st.push.as_mut() {
@@ -798,7 +804,7 @@ fn handle(shared: &Shared, conn: u64, line: &[u8]) -> Result<Next, String> {
             }
             let bytes = Arc::new(bytes);
             shared.stdin.send(Input::Once { seq, data: bytes.clone() }).map_err(|_| "write_once: input closed")?;
-            st.once = Some(OnceWrite { seq, data: bytes, result: OnceResult::Pending, released: false });
+            st.once = Some(OnceWrite { seq, data: bytes, result: OnceResult::Pending, released: false, verified_conn: conn });
             if let Some(push) = st.push.as_mut() {
                 push.once_wanted = next_wanted;
             }
@@ -810,6 +816,9 @@ fn handle(shared: &Shared, conn: u64, line: &[u8]) -> Result<Next, String> {
                 return Ok(Next::Leave);
             }
             let once = st.once.as_mut().filter(|once| once.seq == seq).ok_or("write_release: unknown sequence")?;
+            if once.verified_conn != conn {
+                return Err("write_release: input is not verified on this connection".into());
+            }
             if once.result != OnceResult::Written {
                 return Err("write_release: write is not complete".into());
             }
