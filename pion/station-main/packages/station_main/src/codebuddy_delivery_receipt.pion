@@ -1,0 +1,134 @@
+// A receipt and its SQLite effects must commit together. The station does not
+// use this until its actor and runner ownership checks are connected.
+import "base_codec"
+import "crypto"
+import "sql_db"
+
+pub enum CodebuddyReceiptResult {
+  Applied
+  AlreadyApplied
+}
+
+struct CodebuddyReceiptRow {
+  runner : String
+  revision : Int64
+  digest : String
+  previous_runner : Option[String]
+}
+
+fn codebuddy_receipt_error(message : String) -> sql_db::SqlError { sql_db::sql_error(-1, message) }
+
+fn codebuddy_receipt_prepare(t : sql_db::Db, session_key : String) -> Result[Option[CodebuddyReceiptRow], sql_db::SqlError] {
+  if t.autocommit() { return Err(codebuddy_receipt_error("CodeBuddy receipt requires a transaction")) }
+  if session_key.length() == 0 || session_key.to_bytes().length() > 4096 { return Err(codebuddy_receipt_error("invalid CodeBuddy session key")) }
+  let key_bytes = session_key.to_bytes()
+  for i in 0..<key_bytes.length() { if key_bytes[i].to_int() == 0 { return Err(codebuddy_receipt_error("invalid CodeBuddy session key")) } }
+  match t.run(
+    "CREATE TABLE IF NOT EXISTS codebuddy_delivery_receipts (session_key TEXT PRIMARY KEY REFERENCES sessions(key) ON DELETE CASCADE, runner_instance TEXT NOT NULL, revision TEXT NOT NULL, digest TEXT NOT NULL, previous_runner TEXT)",
+    [],
+  ) { Ok(_) => (), Err(e) => return Err(e) }
+  let row = match t.first("SELECT runner_instance, revision, digest, previous_runner FROM codebuddy_delivery_receipts WHERE session_key = ?1", [base_codec::json_str(session_key)]) {
+    Ok(Some(value)) => value
+    Ok(None) => return Ok(None)
+    Err(e) => return Err(e)
+  }
+  let runner = match row.get("runner_instance") { Some(base_codec::Json::Str(value)) => value, _ => return Err(codebuddy_receipt_error("invalid CodeBuddy receipt")) }
+  let raw_revision = match row.get("revision") { Some(base_codec::Json::Str(value)) => value, _ => return Err(codebuddy_receipt_error("invalid CodeBuddy receipt")) }
+  let revision = match base_codec::parse_int64_str(raw_revision) {
+    Some(value) => if value > 0L && value.to_string() == raw_revision { value } else { return Err(codebuddy_receipt_error("invalid CodeBuddy receipt")) }
+    None => return Err(codebuddy_receipt_error("invalid CodeBuddy receipt"))
+  }
+  let digest = match row.get("digest") { Some(base_codec::Json::Str(value)) => value, _ => return Err(codebuddy_receipt_error("invalid CodeBuddy receipt")) }
+  let previous = match row.get("previous_runner") {
+    Some(base_codec::Json::Str(value)) => Some(value)
+    Some(base_codec::Json::Null) => None
+    _ => return Err(codebuddy_receipt_error("invalid CodeBuddy receipt"))
+  }
+  Ok(Some(CodebuddyReceiptRow::{ runner: runner, revision: revision, digest: digest, previous_runner: previous }))
+}
+
+fn codebuddy_receipt_digest(
+  journal : CodebuddyJournal,
+  transcript : String,
+  session_id : String,
+  runner : String,
+  format_number : (Double) -> String,
+) -> Result[String, sql_db::SqlError] {
+  if journal.pending is Some(_) || journal.runner_instance != runner { return Err(codebuddy_receipt_error("invalid CodeBuddy receipt identity")) }
+  let raw = codebuddy_journal_encode(journal, format_number)
+  if raw.to_bytes().length() > CODEBUDDY_COMMIT_BYTES { return Err(codebuddy_receipt_error("CodeBuddy receipt exceeds limit")) }
+  match codebuddy_journal_decode(raw, transcript, session_id) {
+    Ok(_) => Ok(crypto::sha256_hex(raw.to_bytes()))
+    Err(_) => Err(codebuddy_receipt_error("invalid CodeBuddy receipt identity"))
+  }
+}
+
+fn codebuddy_receipt_write(t : sql_db::Db, session_key : String, journal : CodebuddyJournal, digest : String) -> Result[Unit, sql_db::SqlError] {
+  let previous = match journal.previous_runner { Some(value) => base_codec::json_str(value), None => base_codec::json_null() }
+  match t.run(
+    "INSERT INTO codebuddy_delivery_receipts (session_key, runner_instance, revision, digest, previous_runner) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(session_key) DO UPDATE SET runner_instance = excluded.runner_instance, revision = excluded.revision, digest = excluded.digest, previous_runner = excluded.previous_runner",
+    [base_codec::json_str(session_key), base_codec::json_str(journal.runner_instance), base_codec::json_str(journal.revision.to_string()), base_codec::json_str(digest), previous],
+  ) { Ok(_) => Ok(()), Err(e) => Err(e) }
+}
+
+/// The caller verifies the session mapping and runner ownership first. `apply`
+/// may only change this database. Publish events only after the outer commit.
+/// Recovery of in-memory actor state and external events needs its own design.
+pub fn codebuddy_apply_delivery_in_tx(
+  t : sql_db::Db,
+  session_key : String,
+  transcript : String,
+  session_id : String,
+  runner : String,
+  journal : CodebuddyJournal,
+  format_number : (Double) -> String,
+  apply : (sql_db::Db) -> Result[Unit, sql_db::SqlError],
+) -> Result[CodebuddyReceiptResult, sql_db::SqlError] {
+  if journal.delivery is None || journal.previous_runner is Some(_) { return Err(codebuddy_receipt_error("invalid CodeBuddy delivery receipt")) }
+  let digest = match codebuddy_receipt_digest(journal, transcript, session_id, runner, format_number) { Ok(value) => value, Err(e) => return Err(e) }
+  let current = match codebuddy_receipt_prepare(t, session_key) { Ok(value) => value, Err(e) => return Err(e) }
+  match current {
+    Some(row) => {
+      if row.runner != runner { return Err(codebuddy_receipt_error("CodeBuddy receipt runner changed")) }
+      if row.revision == journal.revision {
+        if row.previous_runner is None && row.digest == digest { return Ok(CodebuddyReceiptResult::AlreadyApplied) }
+        return Err(codebuddy_receipt_error("CodeBuddy receipt conflicts"))
+      }
+      if row.revision == 9223372036854775807L || journal.revision != row.revision + 1L { return Err(codebuddy_receipt_error("CodeBuddy receipt is out of order")) }
+    }
+    None => ()
+  }
+  match apply(t) { Ok(_) => (), Err(e) => return Err(e) }
+  match codebuddy_receipt_write(t, session_key, journal, digest) { Ok(_) => (), Err(e) => return Err(e) }
+  Ok(CodebuddyReceiptResult::Applied)
+}
+
+/// Record a verified runner transition before accepting the successor's first
+/// delivery. The caller must already have stopped and fenced the predecessor.
+pub fn codebuddy_transition_receipt_in_tx(
+  t : sql_db::Db,
+  session_key : String,
+  transcript : String,
+  session_id : String,
+  previous_runner : String,
+  journal : CodebuddyJournal,
+  format_number : (Double) -> String,
+) -> Result[CodebuddyReceiptResult, sql_db::SqlError] {
+  if journal.delivery is Some(_) || journal.previous_runner != Some(previous_runner) || previous_runner == journal.runner_instance {
+    return Err(codebuddy_receipt_error("invalid CodeBuddy receipt transition"))
+  }
+  let digest = match codebuddy_receipt_digest(journal, transcript, session_id, journal.runner_instance, format_number) { Ok(value) => value, Err(e) => return Err(e) }
+  let current = match codebuddy_receipt_prepare(t, session_key) { Ok(value) => value, Err(e) => return Err(e) }
+  match current {
+    Some(row) => {
+      if row.runner == journal.runner_instance && row.revision == journal.revision && row.digest == digest && row.previous_runner == Some(previous_runner) {
+        return Ok(CodebuddyReceiptResult::AlreadyApplied)
+      }
+      if row.runner != previous_runner || row.revision == 9223372036854775807L || journal.revision != row.revision + 1L {
+        return Err(codebuddy_receipt_error("stale CodeBuddy receipt transition"))
+      }
+    }
+    None => ()
+  }
+  match codebuddy_receipt_write(t, session_key, journal, digest) { Ok(_) => Ok(CodebuddyReceiptResult::Applied), Err(e) => Err(e) }
+}
