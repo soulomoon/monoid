@@ -15,6 +15,12 @@ pub struct CodebuddyPendingAppend {
   pub bytes : Bytes
 }
 
+/// An event remains here until its receiver has applied it idempotently.
+pub struct CodebuddyDelivery {
+  pub kind : String
+  pub body : String
+}
+
 pub struct CodebuddyJournal {
   pub transcript : String
   pub checkpoint : CodebuddyTranscriptCheckpoint
@@ -24,6 +30,75 @@ pub struct CodebuddyJournal {
   pub transcript_size : Int64
   pub revision : Int64
   pub pending : Option[CodebuddyPendingAppend]
+  pub delivery : Option[CodebuddyDelivery]
+}
+
+fn codebuddy_delivery_valid(delivery : CodebuddyDelivery) -> Bool {
+  if delivery.kind != "header" && delivery.kind != "prompt" && delivery.kind != "inject" &&
+  delivery.kind != "output" && delivery.kind != "cut-short" { return false }
+  if delivery.body.to_bytes().length() > CODEBUDDY_COMMIT_BYTES { return false }
+  let body = match js_json::parse(delivery.body) {
+    Ok(js_json::JValue::Obj(fields)) => if fields.length() == 5 { js_json::JValue::Obj(fields) } else { return false }
+    _ => return false
+  }
+  let time = match codebuddy_journal_nonnegative(body.get("time")) { Some(value) => value, None => return false }
+  if time > 9007199254740991L { return false }
+  match body.get("events") {
+    Some(js_json::JValue::Arr(events)) => {
+      for i in 0..<events.length() {
+        match codebuddy_journal_string(events[i].get("type")) {
+          Some(kind) => if kind.length() == 0 || kind == "kept" { return false }
+          None => return false
+        }
+      }
+    }
+    _ => return false
+  }
+  match (delivery.kind, body.get("line")) {
+    ("output", Some(js_json::JValue::Str(_))) => ()
+    ("output", _) => return false
+    (_, Some(js_json::JValue::Null)) => ()
+    _ => return false
+  }
+  match (delivery.kind, body.get("input")) {
+    ("prompt", Some(js_json::JValue::Obj(fields))) | ("inject", Some(js_json::JValue::Obj(fields))) => {
+      if fields.length() != 3 { return false }
+      let input = js_json::JValue::Obj(fields)
+      let id = match codebuddy_journal_string(input.get("id")) { Some(value) => value, None => return false }
+      if (delivery.kind == "prompt" && (!id.starts_with("prompt:") || id.length() <= 7)) ||
+      (delivery.kind == "inject" && (!id.starts_with("steer:") || id.length() <= 6)) { return false }
+      let bytes = id.to_bytes()
+      let from = if delivery.kind == "prompt" { 7 } else { 6 }
+      if bytes.length() > 256 { return false }
+      for i in from..<bytes.length() {
+        let b = bytes[i].to_int() & 255
+        if !((b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 95) { return false }
+      }
+      if codebuddy_journal_string(input.get("text")) is None { return false }
+      match input.get("takeover") {
+        Some(js_json::JValue::Bool(value)) => if delivery.kind == "prompt" && value { return false }
+        _ => return false
+      }
+    }
+    ("prompt", _) | ("inject", _) => return false
+    (_, Some(js_json::JValue::Null)) => ()
+    _ => return false
+  }
+  match (delivery.kind, body.get("outcome")) {
+    ("cut-short", Some(js_json::JValue::Obj(fields))) => {
+      if fields.length() != 2 { return false }
+      let outcome = js_json::JValue::Obj(fields)
+      match (codebuddy_journal_string(outcome.get("kind")), outcome.get("message")) {
+        (Some("failed"), Some(js_json::JValue::Str(_))) => ()
+        (Some("completed"), Some(js_json::JValue::Null)) | (Some("aborted"), Some(js_json::JValue::Null)) => ()
+        _ => return false
+      }
+    }
+    ("cut-short", _) => return false
+    (_, Some(js_json::JValue::Null)) => ()
+    _ => return false
+  }
+  true
 }
 
 /// Bind an offset to one verified runner instance, not just a reusable runner
@@ -200,8 +275,12 @@ pub fn codebuddy_journal_encode(journal : CodebuddyJournal, format_number : (Dou
     Some(value) => codebuddy_jstr(value)
     None => js_json::JValue::Null
   }
+  let delivery = match journal.delivery {
+    Some(value) => codebuddy_jobj([("kind", codebuddy_jstr(value.kind)), ("body", codebuddy_jstr(value.body))])
+    None => js_json::JValue::Null
+  }
   js_json::stringify_with_num(codebuddy_jobj([
-    ("version", codebuddy_jstr("4")),
+    ("version", codebuddy_jstr("5")),
     ("transcript", codebuddy_jstr(journal.transcript)),
     ("runnerInstance", codebuddy_jstr(journal.runner_instance)),
     ("previousRunner", previous),
@@ -211,6 +290,7 @@ pub fn codebuddy_journal_encode(journal : CodebuddyJournal, format_number : (Dou
     ("turn", journal.checkpoint.turn),
     ("state", journal.checkpoint.state),
     ("pending", pending),
+    ("delivery", delivery),
   ]), format_number)
 }
 
@@ -221,7 +301,7 @@ pub fn codebuddy_journal_decode(raw : String, transcript : String, session_id : 
     Ok(v) => v
     Err(_) => return Err("invalid CodeBuddy journal JSON")
   }
-  if codebuddy_journal_string(value.get("version")) != Some("4") ||
+  if codebuddy_journal_string(value.get("version")) != Some("5") ||
   codebuddy_journal_string(value.get("transcript")) != Some(transcript) {
     return Err("invalid CodeBuddy journal identity")
   }
@@ -296,6 +376,20 @@ pub fn codebuddy_journal_decode(raw : String, transcript : String, session_id : 
   if previous_runner is Some(_) && (runner_offset != 0L || pending is Some(_)) {
     return Err("invalid CodeBuddy runner transition checkpoint")
   }
+  let delivery = match value.get("delivery") {
+    Some(js_json::JValue::Null) => None
+    Some(js_json::JValue::Obj(fields)) => {
+      if fields.length() != 2 { return Err("invalid CodeBuddy delivery") }
+      let obj = js_json::JValue::Obj(fields)
+      let kind = match codebuddy_journal_string(obj.get("kind")) { Some(v) => v, None => return Err("invalid CodeBuddy delivery") }
+      let body = match codebuddy_journal_string(obj.get("body")) { Some(v) => v, None => return Err("invalid CodeBuddy delivery") }
+      let item = CodebuddyDelivery::{ kind: kind, body: body }
+      if !codebuddy_delivery_valid(item) { return Err("invalid CodeBuddy delivery") }
+      Some(item)
+    }
+    _ => return Err("invalid CodeBuddy delivery")
+  }
+  if previous_runner is Some(_) && delivery is Some(_) { return Err("invalid CodeBuddy transition delivery") }
   Ok(CodebuddyJournal::{
     transcript: transcript,
     checkpoint: CodebuddyTranscriptCheckpoint::{ turn: turn, state: state },
@@ -305,6 +399,7 @@ pub fn codebuddy_journal_decode(raw : String, transcript : String, session_id : 
     transcript_size: transcript_size,
     revision: revision,
     pending: pending,
+    delivery: delivery,
   })
 }
 
@@ -319,6 +414,11 @@ fn codebuddy_same_journal(a : CodebuddyJournal, b : CodebuddyJournal) -> Bool {
   if a.transcript != b.transcript || a.runner_instance != b.runner_instance || a.previous_runner != b.previous_runner || a.revision != b.revision || a.runner_offset != b.runner_offset || a.transcript_size != b.transcript_size ||
   !js_json::jvalue_eq(a.checkpoint.turn, b.checkpoint.turn) || !js_json::jvalue_eq(a.checkpoint.state, b.checkpoint.state) {
     return false
+  }
+  match (a.delivery, b.delivery) {
+    (None, None) => ()
+    (Some(x), Some(y)) => if x.kind != y.kind || x.body != y.body { return false }
+    _ => return false
   }
   match (a.pending, b.pending) {
     (None, None) => true
@@ -409,6 +509,7 @@ pub fn codebuddy_recover_append(port : CodebuddyJournalPort, journal : Codebuddy
 
 fn codebuddy_validate_next(port : CodebuddyJournalPort, journal : CodebuddyJournal, previous_size : Int64) -> Result[Unit, String] {
   if !codebuddy_runner_instance_valid(journal.runner_instance) || journal.previous_runner is Some(_) { return Err("invalid CodeBuddy runner instance") }
+  match journal.delivery { Some(item) => if !codebuddy_delivery_valid(item) { return Err("invalid CodeBuddy delivery") }, None => () }
   let current = match (port.load)() {
     Ok(v) => v
     Err(e) => return Err(e)
@@ -421,6 +522,7 @@ fn codebuddy_validate_next(port : CodebuddyJournalPort, journal : CodebuddyJourn
         Err(e) => return Err(e)
       }
       if previous.pending is Some(_) { return Err("CodeBuddy journal has an unfinished append") }
+      if previous.delivery is Some(_) { return Err("CodeBuddy delivery is not confirmed") }
       if previous.revision <= 0L || previous.revision == 9223372036854775807L ||
       previous.transcript != journal.transcript || previous.runner_instance != journal.runner_instance || journal.revision != previous.revision + 1L ||
       journal.runner_offset < previous.runner_offset || previous.transcript_size != previous_size {
@@ -430,6 +532,18 @@ fn codebuddy_validate_next(port : CodebuddyJournalPort, journal : CodebuddyJourn
   }
   if journal.runner_offset < 0L || journal.transcript_size < 0L || previous_size < 0L { return Err("invalid CodeBuddy journal offset") }
   Ok(())
+}
+
+/// Clear only the exact persisted event after its receiver has applied it
+/// idempotently. A failed directory sync may be retried without skipping work.
+fn codebuddy_confirm_delivery(port : CodebuddyJournalPort, expected : CodebuddyJournal) -> Result[CodebuddyJournal, String] {
+  if expected.pending is Some(_) || expected.delivery is None { return Err("no CodeBuddy delivery to confirm") }
+  let cleared = CodebuddyJournal::{ ..expected, delivery: None }
+  let current = match (port.load)() { Ok(Some(value)) => value, Ok(None) => return Err("CodeBuddy checkpoint missing"), Err(e) => return Err(e) }
+  if !codebuddy_same_journal(current, expected) && !codebuddy_same_journal(current, cleared) { return Err("stale CodeBuddy delivery confirmation") }
+  let safe = match codebuddy_recover_append(port, current) { Ok(value) => value, Err(e) => return Err(e) }
+  if safe.delivery is None { return Ok(safe) }
+  match codebuddy_store_durable(port, cleared) { Ok(_) => Ok(cleared), Err(e) => Err(e) }
 }
 
 /// Save parser state for an output frame that produced no transcript lines.

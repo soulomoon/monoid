@@ -6,6 +6,7 @@ import copy
 import json
 import os
 from pathlib import Path
+import select
 import subprocess
 import sys
 import tempfile
@@ -129,6 +130,47 @@ def main() -> None:
         assert frames(adopted_result)[0] == {"op": "ready", "journal": None, "transcriptSize": "8"}
         assert frames(adopted_result)[1]["op"] == "committed"
         assert existing_file.read_bytes() == b"existingmore"
+
+        delivery_dir = root / "delivery"
+        delivery_dir.mkdir()
+        delivered = copy.deepcopy(intent)
+        delivery_body = json.dumps({"events": [], "line": "answer", "input": None, "outcome": None, "time": "1"}, separators=(",", ":"))
+        delivered.update(transcript=str(delivery_dir / f"{session}.jsonl"), revision="1", runnerOffset="4",
+                         transcriptSize="3", pending={"at": "0", "bytes": base64.b64encode(b"new").decode("ascii")},
+                         delivery={"kind": "output", "body": delivery_body})
+        writer = subprocess.Popen(
+            [str(binary), "--internal-codebuddy-journal", str(delivery_dir), session],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+        )
+        try:
+            assert writer.stdin is not None and writer.stdout is not None
+            readable, _, _ = select.select([writer.stdout], [], [], 10)
+            assert readable and json.loads(writer.stdout.readline())["op"] == "ready"
+            writer.stdin.write(encode(delivered))
+            writer.stdin.flush()
+            readable, _, _ = select.select([writer.stdout], [], [], 10)
+            assert readable and json.loads(writer.stdout.readline())["op"] == "committed"
+            writer.kill()
+            writer.wait(timeout=30)
+        finally:
+            if writer.poll() is None:
+                writer.kill()
+                writer.wait(timeout=30)
+        observed = frames(worker(delivery_dir))[0]["journal"]
+        assert observed["pending"] is None and observed["delivery"] == delivered["delivery"]
+        later = copy.deepcopy(observed)
+        later.update(revision="2", runnerOffset="5", delivery=None)
+        refused = worker(delivery_dir, encode(later))
+        assert refused.returncode != 0 and "not confirmed" in frames(refused)[-1]["message"]
+        wrong = copy.deepcopy(observed)
+        wrong["delivery"]["body"] = delivery_body.replace("answer", "other")
+        refused = worker(delivery_dir, encode({"op": "confirm", "journal": wrong}))
+        assert refused.returncode != 0 and "stale" in frames(refused)[-1]["message"]
+        confirmed = worker(delivery_dir, encode({"op": "confirm", "journal": observed}) * 2 + encode(later))
+        assert confirmed.returncode == 0
+        assert [item["op"] for item in frames(confirmed)] == ["ready", "confirmed", "confirmed", "committed"]
+        assert frames(worker(delivery_dir))[0]["journal"]["delivery"] is None
+        assert (delivery_dir / f"{session}.jsonl").read_bytes() == b"new"
 
         transition_dir = root / "transition"
         transition_dir.mkdir()

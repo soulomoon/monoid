@@ -66,6 +66,7 @@ fn codebuddy_test_journal(at : Int64, data : String) -> CodebuddyJournal {
     transcript_size: at + data.to_bytes().length().to_int64(),
     revision: 1L,
     pending: Some(CodebuddyPendingAppend::{ at: at, bytes: data.to_bytes() }),
+    delivery: None,
   }
 }
 
@@ -276,6 +277,67 @@ test "CodeBuddy journal stores parser state when a frame emits no lines" {
   }
 }
 
+test "CodeBuddy delivery survives recovery until the exact event is confirmed" {
+  let fs = CodebuddyTestJournalFs::new("head")
+  let item = CodebuddyDelivery::{ kind: "output", body: "{\"line\":\"answer\",\"events\":[],\"input\":null,\"outcome\":null,\"time\":\"1\"}" }
+  let journal = CodebuddyJournal::{ ..codebuddy_test_journal(4L, "ABCD"), delivery: Some(item) }
+  let saved = match codebuddy_commit_append(fs.port(), journal) { Ok(value) => value, Err(e) => panic(e) }
+  let encoded = codebuddy_journal_encode(saved, codebuddy_t_num)
+  let loaded = match codebuddy_journal_decode(encoded, saved.transcript, "s") { Ok(value) => value, Err(e) => panic(e) }
+  codebuddy_t_expect(codebuddy_same_journal(saved, loaded), "delivery survives checkpoint codec")
+  match codebuddy_recover_append(fs.port(), saved) {
+    Ok(value) => codebuddy_t_expect(value.delivery is Some(_), "recovery retains the event")
+    Err(e) => panic(e)
+  }
+  let next = CodebuddyJournal::{ ..saved, revision: 2L, delivery: None, runner_offset: 121L }
+  codebuddy_t_expect(codebuddy_commit_state(fs.port(), next).is_err(), "later work cannot overwrite an unconfirmed event")
+  codebuddy_t_expect(CodebuddyCommitLane::new(saved.transcript, "s", saved.runner_instance, 1L, Some(encoded), 8L).is_err(), "unconfirmed event requires recovery")
+  let other = CodebuddyJournal::{ ..saved, delivery: Some(CodebuddyDelivery::{ kind: "output", body: "{\"line\":\"other\",\"events\":[],\"input\":null,\"outcome\":null,\"time\":\"1\"}" }) }
+  codebuddy_t_expect(codebuddy_confirm_delivery(fs.port(), other).is_err(), "a different event cannot be confirmed")
+  codebuddy_t_expect(codebuddy_rebind_after_exit(fs.port(), saved.runner_instance, 1L, "codebuddy-runner:124:457", fn(_instance) { true }).is_err(), "unconfirmed event blocks runner transition")
+  fs.fail_checkpoint_at = fs.checkpoint_syncs + 2
+  codebuddy_t_expect(codebuddy_confirm_delivery(fs.port(), saved).is_err(), "directory sync failure does not confirm delivery")
+  fs.fail_checkpoint_at = 0
+  match codebuddy_confirm_delivery(fs.port(), saved) {
+    Ok(value) => codebuddy_t_expect(value.delivery is None && value.revision == 1L, "retry confirms the same event")
+    Err(e) => panic(e)
+  }
+  codebuddy_t_expect(codebuddy_commit_state(fs.port(), next).is_ok(), "later checkpoint follows confirmed delivery")
+  codebuddy_t_expect(codebuddy_confirm_delivery(fs.port(), saved).is_err(), "old confirmation cannot replace newer work")
+}
+
+test "CodeBuddy commit lane holds an unconfirmed durable event" {
+  let lane = codebuddy_lane()
+  let journal = CodebuddyJournal::{ ..codebuddy_test_journal(4L, "ABCD"), delivery: Some(CodebuddyDelivery::{ kind: "output", body: "{\"line\":\"answer\",\"events\":[],\"input\":null,\"outcome\":null,\"time\":\"1\"}" }) }
+  codebuddy_t_expect(lane.enqueue(codebuddy_journal_encode(journal, codebuddy_t_num)).is_ok(), "event queued")
+  let _ = match lane.take() { Some(value) => value, None => panic("work missing") }
+  match lane.complete(27L, 1L, Ok(120L)) { Ok(_) => (), Err(e) => panic(e) }
+  codebuddy_t_expect(!lane.is_idle(), "durable event still blocks release")
+  let cleared = CodebuddyJournal::{ ..journal, pending: None, delivery: None }
+  codebuddy_t_expect(!lane.can_handover(cleared), "caller cannot pretend the event was confirmed")
+  codebuddy_t_expect(lane.enqueue(codebuddy_lane_item(2L, 121L)).is_err(), "later work waits for confirmation")
+}
+
+test "CodeBuddy delivery validates output, input and exit payloads" {
+  let output = "{\"events\":[{\"type\":\"live\"}],\"line\":\"{}\",\"input\":null,\"outcome\":null,\"time\":\"7\"}"
+  codebuddy_t_expect(codebuddy_delivery_valid(CodebuddyDelivery::{ kind: "output", body: output }), "valid output")
+  for bad in [
+    output.replace("\"line\":\"{}\"", "\"line\":null"),
+    output.replace("\"type\":\"live\"", "\"type\":\"kept\""),
+    output.replace("\"time\":\"7\"", "\"time\":\"07\""),
+    output.replace("\"input\":null", "\"input\":{}"),
+  ] {
+    codebuddy_t_expect(!codebuddy_delivery_valid(CodebuddyDelivery::{ kind: "output", body: bad }), "malformed output refused")
+  }
+  let prompt = "{\"events\":[],\"line\":null,\"input\":{\"id\":\"prompt:1\",\"text\":\"hello\",\"takeover\":false},\"outcome\":null,\"time\":\"8\"}"
+  codebuddy_t_expect(codebuddy_delivery_valid(CodebuddyDelivery::{ kind: "prompt", body: prompt }), "valid prompt")
+  codebuddy_t_expect(!codebuddy_delivery_valid(CodebuddyDelivery::{ kind: "prompt", body: prompt.replace("\"prompt:1\"", "\"prompt:\"") }), "empty prompt id refused")
+  codebuddy_t_expect(!codebuddy_delivery_valid(CodebuddyDelivery::{ kind: "prompt", body: prompt.replace("\"takeover\":false", "\"takeover\":true") }), "ordinary prompt cannot take over")
+  let ended = "{\"events\":[],\"line\":null,\"input\":null,\"outcome\":{\"kind\":\"failed\",\"message\":\"exit\"},\"time\":\"9\"}"
+  codebuddy_t_expect(codebuddy_delivery_valid(CodebuddyDelivery::{ kind: "cut-short", body: ended }), "valid failed exit")
+  codebuddy_t_expect(!codebuddy_delivery_valid(CodebuddyDelivery::{ kind: "cut-short", body: ended.replace("\"message\":\"exit\"", "\"message\":null") }), "failure requires a message")
+}
+
 test "CodeBuddy checkpoints bind offsets to the exact runner instance" {
   match codebuddy_runner_instance("codebuddy-runner", 123, 456L) {
     Ok(value) => codebuddy_t_expect(value == "codebuddy-runner:123:456", "canonical runner identity")
@@ -380,7 +442,7 @@ test "CodeBuddy journal codec preserves checkpoint and rejects foreign or damage
     Err(e) => panic(e)
   }
   for bad in [
-    raw.replace("\"version\":\"4\"", "\"version\":\"3\""),
+    raw.replace("\"version\":\"5\"", "\"version\":\"4\""),
     raw.replace("\"runnerInstance\":\"codebuddy-runner:123:456\"", "\"runnerInstance\":\"codebuddy-runner:0123:456\""),
     raw.replace("\"previousRunner\":null", "\"previousRunner\":\"other-runner:123:456\""),
     raw.replace("\"transcriptSize\":\"8\"", "\"transcriptSize\":\"7\""),
