@@ -660,3 +660,151 @@ fn a_second_runner_for_a_live_id_is_refused() {
     assert!(alive(runner.pid("pid")));
     assert_eq!(runner.files().len(), 4);
 }
+
+#[test]
+fn tracked_input_is_written_once_across_reconnects() {
+    let runner = Runner::start("once", "IFS= read -r a; IFS= read -r b; printf 'values:%s|%s\\n' \"$a\" \"$b\"");
+    let mut first = runner.connect();
+    first.send(json!({"op": "attach"}));
+    first.send(json!({"op": "write_once_info"}));
+    assert_eq!(first.recv().unwrap(), json!({"op": "writeOnceInfo", "version": 1}));
+    for seq in [json!("0"), json!("01"), json!(1), json!("9223372036854775808")] {
+        first.send(json!({"op": "write_once", "seq": seq, "data": B64.encode(b"ignored\n")}));
+        assert_eq!(first.recv().unwrap()["op"], "error");
+    }
+    first.send(json!({"op": "write_once", "seq": "11", "data": B64.encode(b"first\n")}));
+    assert_eq!(first.recv().unwrap(), json!({"op": "writeResult", "seq": "11", "ok": true}));
+    first.leave();
+
+    let mut second = runner.connect();
+    second.send(json!({"op": "attach"}));
+    assert_eq!(second.recv().unwrap(), json!({"op": "writeResult", "seq": "11", "ok": true}));
+    second.send(json!({"op": "write_once", "seq": "11", "data": B64.encode(b"first\n")}));
+    assert_eq!(second.recv().unwrap(), json!({"op": "writeResult", "seq": "11", "ok": true}));
+    second.send(json!({"op": "write_once", "seq": "11", "data": B64.encode(b"other\n")}));
+    assert_eq!(second.recv().unwrap()["op"], "error");
+    second.send(json!({"op": "write_once", "seq": "14", "data": B64.encode(b"second\n")}));
+    assert_eq!(second.recv().unwrap()["op"], "error");
+    second.write(b"not yet\n");
+    assert_eq!(second.recv().unwrap()["op"], "error");
+    for _ in 0..2 {
+        second.send(json!({"op": "write_release", "seq": "11"}));
+        assert_eq!(second.recv().unwrap(), json!({"op": "writeReleased", "seq": "11"}));
+    }
+    second.send(json!({"op": "write_once", "seq": "11", "data": B64.encode(b"first\n")}));
+    assert_eq!(second.recv().unwrap(), json!({"op": "writeReleased", "seq": "11"}));
+    second.send(json!({"op": "write_once", "seq": "14", "data": B64.encode(b"second\n")}));
+    let mut got = [vec![], vec![]];
+    let mut at = [0, 0];
+    let mut confirmed = false;
+    while !confirmed || got[0].len() < b"values:first|second\n".len() {
+        let message = second.recv().expect("runner closed before tracked input finished");
+        match message["op"].as_str() {
+            Some("writeResult") => {
+                assert_eq!(message, json!({"op": "writeResult", "seq": "14", "ok": true}));
+                confirmed = true;
+            }
+            Some("out") => second.take(message, &mut at, &mut got),
+            other => panic!("unexpected runner message {other:?}: {message}"),
+        }
+    }
+    assert_eq!(got[0], b"values:first|second\n");
+    second.send(json!({"op": "write_release", "seq": "14"}));
+    loop {
+        let message = second.recv().expect("runner closed before release");
+        if message["op"] == "writeReleased" {
+            assert_eq!(message["seq"], "14");
+            break;
+        }
+        assert_eq!(message["op"], "exit", "unexpected message: {message}");
+    }
+}
+
+#[test]
+fn failed_tracked_input_cannot_be_released_or_replayed_as_new() {
+    // Keep the agent alive after it closes stdin. A stopped process can be
+    // reported by macOS waitid even when the caller requests exits only.
+    let dir = tmpdir("once-closed");
+    let runner = Runner::start_with("once-closed", &["--cwd", dir.to_str().unwrap()], "exec 0<&-; mkfifo held; printf ready; read x <held");
+    let mut client = runner.connect();
+    client.send(json!({"op": "attach"}));
+    let (mut at, mut got) = ([0, 0], [vec![], vec![]]);
+    client.read_until(&mut at, &mut got, 0, 5);
+    assert_eq!(got[0], b"ready");
+    client.send(json!({"op": "write_once", "seq": "1", "data": B64.encode(b"hello\n")}));
+    assert_eq!(client.recv().unwrap(), json!({"op": "writeResult", "seq": "1", "ok": false}));
+    client.send(json!({"op": "write_release", "seq": "1"}));
+    assert_eq!(client.recv().unwrap()["op"], "error");
+    client.send(json!({"op": "write_once", "seq": "1", "data": B64.encode(b"hello\n")}));
+    assert_eq!(client.recv().unwrap(), json!({"op": "writeResult", "seq": "1", "ok": false}));
+    client.send(json!({"op": "write_once", "seq": "2", "data": B64.encode(b"again\n")}));
+    assert_eq!(client.recv().unwrap()["op"], "error");
+}
+
+#[test]
+fn a_blocked_tracked_input_does_not_block_a_signal() {
+    let dir = tmpdir("once-blocked");
+    let runner = Runner::start_with("once-blocked", &["--cwd", dir.to_str().unwrap()], "mkfifo held; printf ready; read x <held");
+    let mut client = runner.connect();
+    client.send(json!({"op": "attach"}));
+    let (mut at, mut got) = ([0, 0], [vec![], vec![]]);
+    client.read_until(&mut at, &mut got, 0, 5);
+    assert_eq!(got[0], b"ready");
+    client.send(json!({"op": "write_once", "seq": "1", "data": B64.encode(vec![b'x'; 4 * 1024 * 1024])}));
+    client.send(json!({"op": "signal", "signal": "TERM", "group": true}));
+    let (mut failed, mut exited) = (false, false);
+    while !failed || !exited {
+        let message = client.recv().expect("runner closed before the blocked write settled");
+        match message["op"].as_str() {
+            Some("writeResult") => {
+                assert_eq!(message, json!({"op": "writeResult", "seq": "1", "ok": false}));
+                failed = true;
+            }
+            Some("exit") => {
+                assert_eq!(message["signal"], "TERM");
+                exited = true;
+            }
+            other => panic!("unexpected runner message {other:?}: {message}"),
+        }
+    }
+}
+
+#[test]
+fn a_partly_written_input_stays_failed_after_agent_exit() {
+    let runner = Runner::start("once-partial", "head -c 1 >/dev/null");
+    let mut first = runner.connect();
+    first.send(json!({"op": "attach"}));
+    let data = B64.encode(vec![b'x'; 4 * 1024 * 1024]);
+    first.send(json!({"op": "write_once", "seq": "5", "data": data}));
+    let (mut failed, mut exited) = (false, false);
+    while !failed || !exited {
+        let message = first.recv().expect("runner closed before partial write settled");
+        match message["op"].as_str() {
+            Some("writeResult") => {
+                assert_eq!(message, json!({"op": "writeResult", "seq": "5", "ok": false}));
+                failed = true;
+            }
+            Some("exit") => exited = true,
+            other => panic!("unexpected runner message {other:?}: {message}"),
+        }
+    }
+    first.leave();
+    let mut second = runner.connect();
+    second.send(json!({"op": "attach"}));
+    let (mut failed_again, mut exit_again) = (false, false);
+    while !failed_again || !exit_again {
+        let message = second.recv().expect("runner closed before replay");
+        match message["op"].as_str() {
+            Some("writeResult") => {
+                assert_eq!(message, json!({"op": "writeResult", "seq": "5", "ok": false}));
+                failed_again = true;
+            }
+            Some("exit") => exit_again = true,
+            other => panic!("unexpected runner message {other:?}: {message}"),
+        }
+    }
+    second.send(json!({"op": "write_once", "seq": "5", "data": data}));
+    assert_eq!(second.recv().unwrap(), json!({"op": "writeResult", "seq": "5", "ok": false}));
+    second.send(json!({"op": "write_release", "seq": "5"}));
+    assert_eq!(second.recv().unwrap()["op"], "error");
+}

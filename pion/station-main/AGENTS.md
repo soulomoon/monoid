@@ -9,6 +9,7 @@ Standalone sibling Pion workspace (`pion.toml`) for the full Pion station binary
 - The CodeBuddy output gate stages parser state and visible events until the matching worker revision is durable; it is not yet wired into the station or its runner acknowledgements.
 - A CodeBuddy journal retains one pending delivery after the transcript is durable. The output gate and worker controller block later work until it is confirmed; the station receiver must first apply it idempotently, and is not wired yet.
 - CodeBuddy receipt helpers can commit a database effect and its event identity in one transaction. They do not restore in-memory actor state or deliver external notifications.
+- CodeBuddy tracked input must release the runner's receipt before clearing its journal delivery. A runner exit leaves input delivery uncertain; do not retry it on a new runner.
 - CodeBuddy's stream assembler holds split lines without acknowledging them. Pause reads and retain the rejected frame on backpressure; never skip a failed or oversized line.
 - A CodeBuddy worker releases ownership only after stdout EOF and OS exit have both arrived; a Node snapshot additionally requires the producer to be frozen.
 - Keep each CodeBuddy journal lock file after unlock. Node does not take that lock, so handover must also freeze and drain its writer before Pion takes ownership.

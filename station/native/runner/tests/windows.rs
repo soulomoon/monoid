@@ -310,6 +310,70 @@ fn stdin_is_written_and_closed() {
     assert_eq!(exit["code"], 0);
 }
 
+#[test]
+fn tracked_input_is_written_once_across_reconnects() {
+    let runner = Runner::start("once", "set /p sfr_first=& echo ready& set /p sfr_second=& set sfr_first& set sfr_second");
+    let mut first = runner.connect();
+    first.send(json!({"op": "attach"}));
+    first.send(json!({"op": "write_once_info"}));
+    assert_eq!(first.recv().unwrap(), json!({"op": "writeOnceInfo", "version": 1}));
+    first.send(json!({"op": "write_once", "seq": "11", "data": B64.encode(b"first\r\n")}));
+    let (mut at, mut got) = ([0, 0], [vec![], vec![]]);
+    let mut confirmed = false;
+    while !confirmed || got[0].len() < b"ready\r\n".len() {
+        let message = first.recv().expect("runner closed before the first input finished");
+        match message["op"].as_str() {
+            Some("writeResult") => {
+                assert_eq!(message, json!({"op": "writeResult", "seq": "11", "ok": true}));
+                confirmed = true;
+            }
+            Some("out") => first.take(message, &mut at, &mut got),
+            other => panic!("unexpected runner message {other:?}: {message}"),
+        }
+    }
+    assert_eq!(got[0], b"ready\r\n");
+    first.send(json!({"op": "ack", "out": at[0]}));
+    first.leave();
+
+    let mut second = runner.connect();
+    second.send(json!({"op": "attach"}));
+    assert_eq!(second.recv().unwrap(), json!({"op": "writeResult", "seq": "11", "ok": true}));
+    second.send(json!({"op": "write_once", "seq": "11", "data": B64.encode(b"first\r\n")}));
+    assert_eq!(second.recv().unwrap(), json!({"op": "writeResult", "seq": "11", "ok": true}));
+    second.send(json!({"op": "write_once", "seq": "12", "data": B64.encode(b"second\r\n")}));
+    assert_eq!(second.recv().unwrap()["op"], "error");
+    second.send(json!({"op": "write_release", "seq": "11"}));
+    assert_eq!(second.recv().unwrap(), json!({"op": "writeReleased", "seq": "11"}));
+    second.send(json!({"op": "write_once", "seq": "12", "data": B64.encode(b"second\r\n")}));
+    let mut got = [vec![], vec![]];
+    let mut confirmed = false;
+    while !confirmed || got[0].len() < b"sfr_first=first\r\nsfr_second=second\r\n".len() {
+        let message = second.recv().expect("runner closed before tracked input finished");
+        match message["op"].as_str() {
+            Some("writeResult") => {
+                assert_eq!(message, json!({"op": "writeResult", "seq": "12", "ok": true}));
+                confirmed = true;
+            }
+            Some("out") => second.take(message, &mut at, &mut got),
+            Some("exit") => {
+                assert_eq!(message["code"], 0);
+                assert_eq!(got[0], b"sfr_first=first\r\nsfr_second=second\r\n", "agent exited before reporting both inputs");
+            }
+            other => panic!("unexpected runner message {other:?}: {message}"),
+        }
+    }
+    assert_eq!(got[0], b"sfr_first=first\r\nsfr_second=second\r\n");
+    second.send(json!({"op": "write_release", "seq": "12"}));
+    loop {
+        let message = second.recv().expect("runner closed before release");
+        if message["op"] == "writeReleased" {
+            assert_eq!(message["seq"], "12");
+            break;
+        }
+        assert_eq!(message["op"], "exit", "unexpected message: {message}");
+    }
+}
+
 /// The agent starts a ping and says its pid.
 fn agent_with_grandchild(name: &str) -> (Runner, Client, i64) {
     let script = "$p = Start-Process ping.exe -ArgumentList '-n','600','127.0.0.1' -NoNewWindow -PassThru -RedirectStandardOutput NUL; $p.Id; Wait-Process -Id $p.Id";
