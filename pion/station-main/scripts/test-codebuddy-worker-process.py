@@ -59,6 +59,19 @@ def main() -> None:
         assert rows[3]["status"] == "finished"
         saved = json.loads((root / ".gate-session.sf-journal").read_text())
         assert saved["pending"] is None and saved["revision"] == "4"
+        exited = subprocess.run(
+            [str(binary), "--smoke-codebuddy-output-exit", str(root)],
+            text=True,
+            capture_output=True,
+            timeout=30,
+            check=True,
+        )
+        assert "real commits and ordered release passed" in exited.stdout
+        rows = [json.loads(row) for row in (root / "gate-exit.jsonl").read_text().splitlines()]
+        assert rows[2]["type"] == "assistant" and rows[2]["text"] == "saved answer"
+        assert rows[3]["status"] == "error" and rows[3]["error"]["message"] == "process exited"
+        ended = json.loads((root / ".gate-exit.sf-journal").read_text())
+        assert ended["pending"] is None and ended["revision"] == "4" and ended["turn"]["busy"] is False
     print("CodeBuddy worker process: real parent and child passed")
 
 
