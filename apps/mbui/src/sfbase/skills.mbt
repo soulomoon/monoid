@@ -352,6 +352,7 @@ pub fn skills_runtime_label(runtime : String) -> String {
     "agy" => "Antigravity"
     "claude" => "Claude"
     "codex" => "Codex"
+    "codebuddy" => "CodeBuddy"
     "copilot" => "Copilot"
     "cursor" => "Cursor"
     "grok" => "Grok"

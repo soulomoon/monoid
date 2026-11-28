@@ -202,6 +202,7 @@ export const NOTES: [number, string][] = [
   [195, "When choosing a specific model with chat_create, pass both its full model ID and its runtime, because passing only model uses the opening chat's runtime."],
   [196, "For read-only inspection of a shared repository cache clone (history, search, diff on a fixed commit), run `GIT_NO_LAZY_FETCH=1 git -C <repos_dir>/<repo> grep|show|diff|log` without opening a worktree (or open a CoW worktree if a partial clone lacks blobs); when editing or building, use `stillfail -C <repos_dir>/<repo> worktree add --detach <workspace>/<name> origin/main` for a copy-on-write worktree."],
   [197, "Platform attachments (Slack, Feishu, group, Comma) are no longer eagerly downloaded by the station; they appear under Unfetched files with their file ids. Call chat_history with to and fetch=[\"<id>\"] to download what you need (the station deduplicates and coalesces downloads across calls and sessions)."],
+  [198, "For read-only inspection of a shared repository cache clone (history, search, diff on a fixed commit), run `GIT_NO_LAZY_FETCH=1 git -C <repos_dir>/<repo> grep|show|diff|log` without opening a worktree (or open a CoW worktree if a partial clone lacks blobs); when editing or building, use `stillfail -C <repos_dir>/<repo> worktree add --detach <workspace>/<name> origin/main` for a copy-on-write worktree. chat_create accepts runtime codebuddy for a CodeBuddy account configured on the station."],
 ];
 
 /// The last note that replaces every one before it (the instructions rewritten whole): a session behind it hears only

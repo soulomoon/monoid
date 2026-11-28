@@ -574,6 +574,23 @@ test("Hermes variables are offered only on stations that support Hermes", () => 
   assert.ok(!flows.value(topic).groups.find((g: J) => g.id === "local").providers.some((p: J) => p.id === "env-hermes"));
 });
 
+test("CodeBuddy variables are offered only on stations that support CodeBuddy", () => {
+  const { s, flows, topic } = flow();
+  flows.change(topic, 1, "open", {});
+  s.set(overview, { ok: { apiProviders: [], updates: [{ id: "codebuddy", name: "CodeBuddy Code", installed: true }] } });
+  const local = flows.value(topic).groups.find((g: J) => g.id === "local").providers;
+  assert.ok(local.some((p: J) => p.id === "env-codebuddy"));
+  flows.change(topic, 1, "edit", { provider: "env-codebuddy" });
+  assert.equal(flows.value(topic).usesLine, "添加后可用于：CodeBuddy Code");
+  assert.match(flows.value(topic).hint, /\bHOME\b/);
+  assert.match(flows.value(topic).hint, /CODEBUDDY_CONFIG_DIR/);
+  assert.deepEqual(flows.begin(topic, 1), { runtime: "codebuddy", access: { kind: "env" } });
+  flows.finish(topic, 1, null);
+  s.set(overview, { ok: { apiProviders: [], updates: [] } });
+  flows.change(topic, 1, "edit", { back: true });
+  assert.ok(!flows.value(topic).groups.find((g: J) => g.id === "local").providers.some((p: J) => p.id === "env-codebuddy"));
+});
+
 test("Google Colab is aggregated under Google tile across all runtime/key/service combinations", () => {
   const { s, flows, topic } = flow();
   flows.change(topic, 1, "open", {});

@@ -381,6 +381,41 @@ test("live-locator Pion protocol: interleaved A/B ACK, accepted:false retry, can
   }
 });
 
+test("both readers locate a CodeBuddy transcript in the profile home", async (t) => {
+  const bins = resolveDualBinaries(t);
+  if (!bins) return;
+  const fx = makeFixture();
+  const transcript = join(fx.profHome, "codebuddy", "sessions", "cb-1.jsonl");
+  mkdirSync(join(fx.profHome, "codebuddy", "sessions"), { recursive: true });
+  writeFileSync(transcript, "{\"type\":\"session\",\"id\":\"cb-1\"}\n");
+  fx.store.insertSession({
+    key: "ses-codebuddy", connect: "ember", runtime: "codebuddy", profile: "p1",
+    workspace: fx.wsA, token: "tok-cb", createdAt: 400, lastActiveAt: 400, ws: "mine",
+  });
+  fx.store.setRuntimeSessionId("ses-codebuddy", "cb-1");
+
+  try {
+    await withEnv({ STILLFAIL_MB_READER: bins.mb, STILLFAIL_PION_READER: bins.pion }, async () => {
+      for (const engine of ["mb", "pion"] as const) {
+        const locator = new LiveLocator(
+          fx.dir, (key) => fx.store.getSession(key), () => [{ id: "p1", home: fx.profHome }],
+          undefined, undefined, () => ({ readers: { "live-locator": engine } }),
+        );
+        try {
+          assert.deepEqual(await locator.locate("ses-codebuddy"), {
+            runtime: "codebuddy", paths: [{ path: transcript, runtime: "codebuddy" }], current: true,
+          });
+        } finally {
+          await locator.close();
+        }
+      }
+    });
+  } finally {
+    fx.store.close();
+    rmSync(fx.dir, { recursive: true, force: true });
+  }
+});
+
 test("production LiveLocator switches cleanly between real MB and real Pion wrappers via ReaderConfig and rejects shadow", async (t) => {
   const bins = resolveDualBinaries(t);
   if (!bins) return;

@@ -808,7 +808,7 @@ let settings_words_stations : String = "机器 服务器 节点 主机 算力 �
 let settings_words_connects : String = "Slack 飞书 Feishu Lark Comma 机器人 频道 群 接入 connect bot integration channel"
 
 ///|
-let settings_words_profiles : String = "模型 账号 额度 配额 订阅 Claude Codex Gemini OpenAI Anthropic API Cursor Devin profile model quota allowance subscription"
+let settings_words_profiles : String = "模型 账号 额度 配额 订阅 Claude Codex CodeBuddy Gemini OpenAI Anthropic API Cursor Devin profile model quota allowance subscription"
 
 ///|
 let settings_words_decisions : String = "自动审批 自动决定 完结判断 automatic decision completion"

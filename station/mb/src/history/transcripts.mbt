@@ -251,12 +251,12 @@ fn skip_json_value_bytes(b : BytesView, pos : Int, end : Int) -> Int {
 /// guarantees `record_of` + `timeline_of` produces zero entries and zero `ReadState` mutations.
 /// Bails out (returns `false`) whenever any top-level key or `"type"` value contains a `\` escape.
 fn can_skip_record_bytes(runtime : String, raw : BytesView) -> Bool {
-  // dsh and cursor/devin/hermes/agy/copilot validate `time` before checking `type`, so never skip them.
+  // dsh and cursor/devin/hermes/agy/copilot/codebuddy validate `time` before checking `type`, so never skip them.
   let rt_kind = match runtime {
     "claude" => 1
     "pi" => 2
     "grok" => 3
-    "dsh" | "cursor" | "devin" | "hermes" | "agy" | "copilot" => return false
+    "dsh" | "cursor" | "devin" | "hermes" | "agy" | "copilot" | "codebuddy" => return false
     _ => 4 // codex
   }
   let mut end = raw.length()

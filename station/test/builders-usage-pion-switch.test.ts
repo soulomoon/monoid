@@ -420,6 +420,38 @@ test("dual-engine 0-diff: partial commit, file replacement re-read, and segmente
   }
 });
 
+test("both readers count CodeBuddy usage from the profile transcript", async (t) => {
+  const bins = resolveDualBinaries(t);
+  if (!bins) return;
+  const dir = tempdir("codebuddy-usage-switch-");
+  const time = testClock();
+  const now = Date.parse("2026-11-24T12:00:00Z");
+  await time.adjust(now);
+  const home = join(dir, "home");
+  const transcript = join(home, "codebuddy", "sessions", "cb-1.jsonl");
+  appendLines(transcript, [
+    JSON.stringify({ type: "session", id: "cb-1", time: now }),
+    JSON.stringify({ type: "usage", time: now + 1_000, run: "call-1", model: "hy4std", usage: { inputTokens: 100, outputTokens: 7, cacheReadTokens: 20, cacheWriteTokens: 5 } }),
+  ]);
+  const run = async (label: string, bin: string) => {
+    const store = Store.open(join(dir, `${label}.db`), null, time.clock);
+    cleanup.unshift(() => store.close());
+    store.insertSession({
+      key: "ses-codebuddy", connect: "ember", runtime: "codebuddy", profile: "cb",
+      workspace: dir, token: "tok", createdAt: now - 1_000, lastActiveAt: now, ws: "mine",
+    });
+    store.setRuntimeSessionId("ses-codebuddy", "cb-1");
+    store.startTurnFor("turn-1", "ses-codebuddy", "input", { profile: "cb", person: "u@x", thread: null });
+    const counter = new UsageCounter({ store, config: () => ({ dataDir: dir, profiles: [{ home }] }), clock: time.clock, mb: bin });
+    cleanup.unshift(() => counter.stop());
+    assert.equal(await counter.read(new Set(["ses-codebuddy"])), 1);
+    const rows = store.db.prepare("SELECT id, runtime, model, input, output, cache_read, cache_write FROM usage").all().map((row) => ({ ...row }));
+    assert.deepEqual(rows, [{ id: "codebuddy:call-1", runtime: "codebuddy", model: "hy4std", input: 100, output: 7, cache_read: 20, cache_write: 5 }]);
+    return dumpUsageDb(store);
+  };
+  assert.deepEqual(await run("pion", bins.pion), await run("mb", bins.mb));
+});
+
 test("cross-engine state handover: MB reads first half (writing usage_files & speed cursor) -> Pion resumes with 0-diff", async (t) => {
   const bins = resolveDualBinaries(t);
   if (!bins) return;

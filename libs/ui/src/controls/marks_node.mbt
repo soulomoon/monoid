@@ -165,6 +165,7 @@ fn maker_of(maker : String, runtime : String) -> String {
   } else {
     match runtime {
       "codex" => "openai"
+      "codebuddy" => "tencent"
       "dsh" => "dsh"
       "grok" => "xai"
       "cursor" => "cursor"
@@ -330,6 +331,7 @@ pub fn provider_logo_node(
   } else {
     match runtime {
       "codex" => "openai"
+      "codebuddy" => "tencent"
       "grok" => "xai"
       "cursor" => "cursor"
       "devin" => "devin"

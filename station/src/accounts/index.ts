@@ -20,7 +20,7 @@ import { shareRefusal } from "../share/index.ts";
 import { HERMES_MODEL_LIMIT } from "../agents/hermes.ts";
 import { agyAccountFile, agyCompany, agyEmailIn, agyToken, classifyFailure as agyClassifyFailure, type AgyCatalog } from "../agents/agy.ts";
 import { expandDevinFusion } from "../agents/devin.ts";
-import { accountRestricted, RUNTIME_KINDS, runtimeKind, runtimeLabel } from "../agents/runtime.ts";
+import { accountRestricted, failureOf, RUNTIME_KINDS, runtimeKind, runtimeLabel } from "../agents/runtime.ts";
 import type { Clock } from "effect";
 import { createHash, randomBytes } from "node:crypto";
 import { access as accessFile, mkdir, readdir, readFile, rename, rm, stat } from "node:fs/promises";
@@ -151,6 +151,8 @@ export type AccountsDeps = {
   agy?: () => { models(profile: Profile): Promise<string[]>; catalog?(profile: Profile): Promise<AgyCatalog> } | undefined;
   /// Copilot's SDK lists every model its GitHub account may use (agents/copilot.ts).
   copilot?: () => { models(profile: Profile): Promise<string[]> } | undefined;
+  /// CodeBuddy reports its model inventory through ACP without running a model turn.
+  codebuddy?: () => { models(profile: Profile): Promise<string[]> } | undefined;
   /// Whether someone follows the events or a turn runs (allowances are asked again on a round only then).
   following?: () => boolean;
   /// The station's environment (where the machine's logins are, and the CLIs found); process.env by default.
@@ -1639,6 +1641,24 @@ export class Accounts {
         check.models = this.checks.get(id)?.models ?? null;
         check.state = "unknown";
         check.detail = tr(lang, "station.profile.hermesModelsFailed", { error: (e as Error).message });
+      }
+    }
+    if (profile.runtime === "codebuddy" && this.deps.codebuddy?.()) {
+      try {
+        check.models = await this.deps.codebuddy()!.models(profile);
+        // A model inventory alone does not prove that the provider will accept this account.
+        check.state = "unknown";
+      } catch (e) {
+        check.models = this.checks.get(id)?.models ?? null;
+        const message = e instanceof Error ? e.message : String(e);
+        if (failureOf(message) === "auth") {
+          check.state = "login";
+          check.detail = tr(lang, "station.profile.signedOut");
+        } else {
+          check.state = "unknown";
+          check.detail = tr(lang, "station.profile.modelsStale", { detail: check.detail });
+          log.warn("accounts", "could not list CodeBuddy models", { profile: id, error: message });
+        }
       }
     }
     // (One signed out of its Google account is said so by its check: no session asked; a subscription whose keychain

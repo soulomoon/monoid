@@ -31,7 +31,7 @@ const member = viewer("dev@example.com", "member");
 
 type Rig = Awaited<ReturnType<typeof rig>>;
 
-async function rig(o: { approval?: string; data?: string; store?: Store; quota?: { n: number }; readQuota?: AccountsDeps["quota"]; resetQuota?: AccountsDeps["resetQuota"]; codex?: AccountsDeps["codex"]; hub?: AccountsDeps["hub"]; hermes?: AccountsDeps["hermes"]; machine?: MachineLogins; check?: AccountsDeps["check"]; checkOnStart?: boolean; discover?: AccountsDeps["discover"]; review?: AccountsDeps["reviewUndecided"]; clock?: Clock.Clock; workspaces?: string[]; shared?: AccountsDeps["shared"]; urls?: AccountsDeps["urls"]; claudeVersion?: string; ownReset?: boolean } = {}) {
+async function rig(o: { approval?: string; data?: string; store?: Store; quota?: { n: number }; readQuota?: AccountsDeps["quota"]; resetQuota?: AccountsDeps["resetQuota"]; codex?: AccountsDeps["codex"]; hub?: AccountsDeps["hub"]; hermes?: AccountsDeps["hermes"]; codebuddy?: AccountsDeps["codebuddy"]; machine?: MachineLogins; check?: AccountsDeps["check"]; checkOnStart?: boolean; discover?: AccountsDeps["discover"]; review?: AccountsDeps["reviewUndecided"]; clock?: Clock.Clock; workspaces?: string[]; shared?: AccountsDeps["shared"]; urls?: AccountsDeps["urls"]; claudeVersion?: string; ownReset?: boolean } = {}) {
   const data = o.data ?? temp("routes");
   const path = join(data, "config.json");
   if (!existsSync(path)) {
@@ -74,6 +74,7 @@ async function rig(o: { approval?: string; data?: string; store?: Store; quota?:
     hub: o.hub,
     reviewUndecided: o.review,
     hermes: o.hermes,
+    codebuddy: o.codebuddy,
     discover: o.discover ?? (async (profile) => ({ state: "unsupported", detail: "", model: null, provider: null, models: [], fingerprint: fingerprint(profile) })),
     clock: o.clock,
     workspaces: () => o.workspaces ?? [],
@@ -1735,6 +1736,31 @@ test("a Hermes profile offers discovered models and keeps a manual selection whe
     assert.deepEqual(r.profile(id)?.models,["custom:model-b","openrouter:model-a"]);
     assert.match(check.detail,/provider unavailable/);
   } finally {await r.close();}
+});
+
+test("a CodeBuddy profile discovers models without claiming authentication and distinguishes sign-out from an outage", async () => {
+  let result: "models" | "auth" | "network" = "models";
+  const r = await rig({ codebuddy: () => ({ models: async () => {
+    if (result === "auth") throw new Error("Authentication required");
+    if (result === "network") throw new Error("network timeout");
+    return ["model-a", "model-b"];
+  } }) });
+  try {
+    const [status, created] = await r.call("POST", "/profiles", { runtime: "codebuddy", access: { kind: "env" } });
+    assert.equal(status, 200);
+    const id = created.id;
+    const checked = await r.accounts.check(id);
+    assert.equal(checked.state, "unknown");
+    assert.deepEqual(checked.models, ["model-a", "model-b"]);
+    assert.deepEqual(r.profile(id)?.models, ["model-a", "model-b"]);
+    result = "network";
+    const unavailable = await r.accounts.check(id);
+    assert.equal(unavailable.state, "unknown");
+    assert.deepEqual(unavailable.models, ["model-a", "model-b"]);
+    result = "auth";
+    const signedOut = await r.accounts.check(id);
+    assert.equal(signedOut.state, "login");
+  } finally { await r.close(); }
 });
 
 test("Claude askQuota strips recheck, triggers check once when ok, and recovers check on later ok quota", async () => {

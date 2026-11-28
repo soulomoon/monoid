@@ -10,6 +10,7 @@ pub fn runtime_label(rt : String) -> String {
   match rt {
     "claude" => "Claude Code"
     "codex" => "Codex"
+    "codebuddy" => "CodeBuddy Code"
     "dsh" => "DeepSeek Harness"
     "grok" => "Grok Build"
     "cursor" => "Cursor"
@@ -28,6 +29,7 @@ pub fn runtime_short(rt : String) -> String {
   match rt {
     "claude" => "CC"
     "codex" => "Codex"
+    "codebuddy" => "CodeBuddy"
     "dsh" => "DSH"
     "grok" => "GROK"
     "cursor" => "Cursor"

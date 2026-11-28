@@ -41,9 +41,12 @@ test "compat parses client runtimes, filters runtime_view, and rewrites SSE fram
   assert_false(takes_every(legacy))
 
   let all = client_runtimes([
-    ("StillFail-Runtimes", "claude, codex, dsh, grok, cursor, devin, hermes, agy, pi, copilot"),
+    ("StillFail-Runtimes", "claude, codex, dsh, grok, cursor, devin, hermes, agy, pi, copilot, codebuddy"),
   ])
   assert_true(takes_every(all))
+  assert_false(takes_every(client_runtimes([
+    ("stillfail-runtimes", "claude,codex,dsh,grok,cursor,devin,hermes,agy,pi,copilot"),
+  ])))
 
   let only_claude = client_runtimes([("stillfail-runtimes", "claude, BAD_NAME, 123")])
   assert_true(only_claude.contains("claude"))
@@ -71,7 +74,7 @@ test "compat parses client runtimes, filters runtime_view, and rewrites SSE fram
 ///|
 test "runtime_compatible passes through full cores and non-2xx responses" {
   let full_headers = [
-    ("stillfail-runtimes", "claude,codex,dsh,grok,cursor,devin,hermes,agy,pi,copilot"),
+    ("stillfail-runtimes", "claude,codex,dsh,grok,cursor,devin,hermes,agy,pi,copilot,codebuddy"),
   ]
   let ans : JsonAnswer = {
     status: 200,

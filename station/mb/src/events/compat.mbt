@@ -19,7 +19,7 @@ let legacy_runtimes : Array[String] = [
 ///|
 /// agents/runtime.ts RUNTIME_KINDS.
 pub let runtime_kinds : Array[String] = [
-  "claude", "codex", "dsh", "grok", "cursor", "devin", "hermes", "agy", "pi", "copilot",
+  "claude", "codex", "dsh", "grok", "cursor", "devin", "hermes", "agy", "pi", "copilot", "codebuddy",
 ]
 
 ///|

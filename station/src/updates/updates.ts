@@ -323,7 +323,7 @@ export class Updates {
   private nodeVersion: Promise<string> | null = null;
   /// The asks of `stillfail-station channel` answered one after another (two SIGHUPs never interleave).
   private answering: Promise<void> = Promise.resolve();
-  private items: Record<Kind, Item> = { station: empty(), claude: empty(), codex: empty(), dsh: empty(), grok: empty(), cursor: empty(), devin: empty(), hermes: empty(), agy: empty(), pi: empty(), copilot: empty() };
+  private items: Record<Kind, Item> = { station: empty(), claude: empty(), codex: empty(), dsh: empty(), grok: empty(), cursor: empty(), devin: empty(), hermes: empty(), agy: empty(), pi: empty(), copilot: empty(), codebuddy: empty() };
   private checkedAt: number | null = null;
   private checking: Promise<void> | null = null;
   /// The reading asked for while one went on, after it (`check`).
@@ -795,6 +795,8 @@ export class Updates {
       at: found?.onPath ?? null,
     };
     if (kind === "hermes") return { ...empty(), ...removed, installed: found !== null, version, latest: null, how: null, note: { key: "station.updates.hermesExternal" } };
+    // CodeBuddy is installed and updated by its owner, not by the station.
+    if (kind === "codebuddy") return { ...empty(), ...removed, installed: found !== null, version, latest: null, how: null, note: { key: "station.updates.codebuddyExternal" } };
     // The Antigravity CLI says no latest version but to itself (`agy update`, which gets it).
     if (kind === "agy") return { ...empty(), ...removed, installed: found !== null, version, latest: null, how: found ? ((await howToUpdateSoon(kind, found, env)) as How) : ((await howToInstallSoon(kind, this.env)) as How) };
     try {

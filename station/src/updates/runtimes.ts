@@ -133,6 +133,7 @@ export async function howToUpdateSoon(kind: Kind, found: Found, env: Env): Promi
   const realPath = found.real.split(platform.paths.separator).join("/");
   const name = kindName(kind);
   if (kind === "station") return new Unable("");
+  if (kind === "codebuddy") return new Unable("station.updates.codebuddyExternal");
   // The Antigravity CLI updates itself on asking (it would in the background too, which its sessions here are kept from).
   if (kind === "agy") return { program: found.onPath, args: ["update"] };
   if (kind === "hermes") return new Unable("station.updates.hermesExternal");
@@ -222,6 +223,7 @@ export async function howToUninstallSoon(kind: Kind, found: Found, env: Env): Pr
   const realPath = found.real.split(platform.paths.separator).join("/");
   const name = kindName(kind);
   const elsewhere = new Unable("station.updates.uninstallElsewhere", { name, path: realPath });
+  if (kind === "codebuddy") return elsewhere;
   if (kind === "station") return new Unable("");
   if (kind === "hermes") return new Unable("station.updates.uninstallHermes");
   // The Antigravity CLI says no way to remove it (docs: antigravity.google/docs/cli).
@@ -312,6 +314,7 @@ CODEX_HOME="$1" CODEX_INSTALL_DIR="$2" CODEX_NON_INTERACTIVE=1 sh -c "$installer
 /// looked at off the station's thread.
 export async function howToInstallSoon(kind: Kind, env: Env, node: OwnNode | null = null): Promise<How | Unable> {
   if (kind === "station") return new Unable("");
+  if (kind === "codebuddy") return new Unable("station.updates.codebuddyExternal");
   if (kind === "hermes") return new Unable("station.updates.hermesExternal");
   if (kind === "claude") return platform.claudeInstall;
   if (kind === "agy") return platform.agyInstall;

@@ -876,10 +876,10 @@ const usesTextOf = present.usesText;
 const runtimeName = format.runtimeLabel;
 
 /// The runtimes a station runs only where its overview's `updates` lists them.
-const LISTED = ["dsh", "grok", "cursor", "devin", "hermes", "agy", "pi", "copilot"];
+const LISTED = ["dsh", "grok", "cursor", "devin", "hermes", "agy", "pi", "copilot", "codebuddy"];
 
-/// The runtimes a station can run: Claude Code and Codex on any; DeepSeek Harness, Grok Build, Cursor, Devin, Hermes Agent,
-/// the Antigravity CLI and Pi each on one that lists its version (a station from before it does not, and is not offered it).
+/// The runtimes a station can run: Claude Code and Codex on any; other runtimes only on stations that list them
+/// (an older station is not offered a runtime it cannot run).
 export function stationRuntimes(overview: J): string[] {
   const listed = (id: string) => arr(get(overview, "updates")).some((u) => get(u, "id") === id);
   return format.RUNTIMES.filter((r) => !LISTED.includes(r) || listed(r));
@@ -1074,6 +1074,7 @@ function profileView(station: string, draft: J, overview: J, manages = false, re
   }
   if (kind === "env") {
     out.usesLine = t("core-views.flow.uses", { uses: runtimeName(runtime) });
+    if (runtime === "codebuddy") out.hint = t("core-views.flow.codebuddy_env_hint");
     out.canSubmit = draft.pending !== true;
     out.submitLabel = t("core-views.flow.add");
     return out;

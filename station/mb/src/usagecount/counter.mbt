@@ -933,10 +933,10 @@ pub async fn Counter::read(self : Counter, ask : Json) -> Json raise {
     added += self.read_file(path, "codex", false, s, file, since)
   }
   // DeepSeek Harness, Grok Build (what the station kept of its turns beside each transcript), Cursor, Devin, Hermes,
-  // Antigravity, Pi, Copilot: each runtime session's own file.
+  // Antigravity, Pi, Copilot, CodeBuddy: each runtime session's own file.
   for s in sessions {
     let runtime = s.runtime
-    if !["dsh", "grok", "cursor", "devin", "hermes", "agy", "pi", "copilot"].contains(runtime) {
+    if !["dsh", "grok", "cursor", "devin", "hermes", "agy", "pi", "copilot", "codebuddy"].contains(runtime) {
       continue
     }
     for source in self.sources(s) {

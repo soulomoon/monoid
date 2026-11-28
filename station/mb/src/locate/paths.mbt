@@ -229,6 +229,7 @@ pub fn transcript_dir(runtime : String) -> String {
     "agy" => "agy/sessions"
     "pi" => "pi/sessions"
     "copilot" => "copilot/sessions"
+    "codebuddy" => "codebuddy/sessions"
     _ => "dsh-sessions"
   }
 }
@@ -236,7 +237,7 @@ pub fn transcript_dir(runtime : String) -> String {
 ///|
 /// agents/runtime.ts `RUNTIME_KINDS`.
 pub fn runtime_kind(runtime : String) -> Bool {
-  ["claude", "codex", "dsh", "grok", "cursor", "devin", "hermes", "agy", "pi", "copilot"].contains(runtime)
+  ["claude", "codex", "dsh", "grok", "cursor", "devin", "hermes", "agy", "pi", "copilot", "codebuddy"].contains(runtime)
 }
 
 ///|
@@ -285,7 +286,7 @@ fn Finder::transcript_in(self : Finder, runtime : String, dir : String, id : Str
   match runtime {
     "dsh" => return self.dsh(dir, id)
     "grok" => return self.grok(dir, id)
-    "cursor" | "devin" | "hermes" | "agy" | "pi" | "copilot" => {
+    "cursor" | "devin" | "hermes" | "agy" | "pi" | "copilot" | "codebuddy" => {
       let path = self.join([dir, id + ".jsonl"])
       return if self.kept(path) { Some(path) } else { None }
     }

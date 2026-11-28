@@ -368,6 +368,16 @@ test("a turn told at once is the calls it says, with the context it ended with; 
   assert.deepEqual(callsOf("dsh", dsh, false, fresh()).map((c) => [c.calls, c.context, c.window]), [[1, 105, 128000]]);
 });
 
+test("CodeBuddy ACP usage records retain the turn's model and token counts", () => {
+  const text = [
+    JSON.stringify({ type: "assistant", text: "hello" }),
+    JSON.stringify({ type: "usage", run: "r1", time: 1000, model: "codebuddy-model", calls: 2, context: 1252, window: 262000, usage: { inputTokens: 10, cacheReadTokens: 5, cacheWriteTokens: 3, outputTokens: 2 } }),
+  ].join("\n");
+  assert.deepEqual(callsOf("codebuddy", text, false, fresh()).map((c) => [c.id, c.model, c.input, c.cacheRead, c.cacheWrite, c.output, c.calls, c.context, c.window]), [
+    ["codebuddy:r1", "codebuddy-model", 10, 5, 3, 2, 2, 1252, 262000],
+  ]);
+});
+
 const group = (g: Partial<UsageGroup>): UsageGroup => ({
   day: "", session: "", thread: null, person: null, profile: null, runtime: "", model: null, fast: false, calls: 0, input: 0, cacheRead: 0,
   cacheWrite: 0, cacheWriteLong: 0, output: 0, ...g,

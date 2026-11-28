@@ -4,6 +4,7 @@ Standalone sibling Pion workspace (`pion.toml`) for the full Pion station binary
 
 ## Boundaries
 
+- This fork's CodeBuddy driver requires the Node station engine (either reader); the Pion station rejects CodeBuddy sessions instead of falling back to another runtime.
 - Reuse `pion/station/TOOLCHAIN` and `pion/station/scripts/ensure-pionc.sh`; never add a second toolchain pin.
 - Keep `pion/station-main/` self-contained on shared packages from `pion/station/packages/`, `pion/rules/packages/`, and `pion/base/packages/base_codec`; do not depend on `pion/client-core/`, `pion/app/`, or UI packages.
 - Do not advertise any role or CLI command in `stillfail-station-pion --version` (`roles:` / `commands:`) until its implementation and verification gates have landed.

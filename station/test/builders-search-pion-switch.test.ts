@@ -645,6 +645,46 @@ test("protocol & wire 0-diff vs real MB: unknown/finished cancel silent, disting
   }
 });
 
+test("both readers search CodeBuddy's kept transcript", async (t) => {
+  const bins = resolveDualBinaries(t);
+  if (!bins) return;
+  const dir = mkdtempSync(join(tmpdir(), "codebuddy-search-switch-"));
+  const dbPath = join(dir, "stillfail.db");
+  const store = Store.open(dbPath, join(dir, "archive"));
+  try {
+    store.insertSession({
+      key: "ses-codebuddy", connect: "ember", runtime: "codebuddy", profile: "cb",
+      workspace: "/w/codebuddy", token: "tok", createdAt: 1, lastActiveAt: 2, ws: "W1",
+    });
+    store.ranIn("ses-codebuddy", "cb-1", "cb");
+    store.setRuntimeSessionId("ses-codebuddy", "cb-1");
+    const transcriptDir = join(dir, "transcripts", "codebuddy");
+    mkdirSync(transcriptDir, { recursive: true });
+    writeFileSync(join(transcriptDir, "cb-1.jsonl"), "{\"type\":\"assistant\",\"time\":1700000000000,\"text\":\"codebuddyneedle in the answer\"}\n");
+
+    const run = async (bin: string) => {
+      const client = new RawLineClient(bin, ["--builder", "search", "--db", dbPath, "--data", dir, "--sep", sep]);
+      try {
+        client.send({ type: "query", id: 1, query: "codebuddyneedle", asker: { workspace: "W1", home: true, scopes: [] }, kinds: ["history"] });
+        for (;;) {
+          const reply = await client.nextJson();
+          if ("scopePending" in reply || "sessionListPending" in reply) continue;
+          assert.equal(reply.groups[0].kind, "history");
+          assert.equal(reply.groups[0].hits.length, 1);
+          assert.match(JSON.stringify(reply.groups[0].hits[0]), /codebuddyneedle/);
+          return reply.groups;
+        }
+      } finally {
+        await client.close();
+      }
+    };
+    assert.deepEqual(await run(bins.pion), await run(bins.mb));
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("cross-engine .zst parity, bidirectional SHA-1 transcript-marks interop (MB<->Pion with raw partial UTF-8 bytes), and live hot-reload new Search (MB -> Pion)", async (t) => {
   const bins = resolveDualBinaries(t);
   if (!bins) return;

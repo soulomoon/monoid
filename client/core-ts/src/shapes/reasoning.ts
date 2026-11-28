@@ -7,6 +7,7 @@ export type Catalog = Record<string, Record<string, string[]>>;
 export function fallback(runtime: string): string[] {
   if (runtime === "codex") return ["minimal", "low", "medium", "high", "xhigh"];
   if (runtime === "dsh") return ["low", "medium", "high", "max"];
+  if (runtime === "codebuddy") return ["minimal", "low", "medium", "high", "xhigh", "max"];
   // Pi takes any of these and clamps it to what its model supports.
   if (runtime === "grok" || runtime === "pi") return ["low", "medium", "high", "xhigh", "max"];
   // Cursor sets no effort: its models are picked by name alone.

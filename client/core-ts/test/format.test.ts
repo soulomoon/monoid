@@ -212,7 +212,7 @@ test("reported_levels_aliases_empty_and_legacy", () => {
 
 test("deepseek_harness_is_named_thinks_at_its_own_levels_and_runs_on_any_endpoint", () => {
   assert.deepEqual(["claude", "codex", "dsh"].map(f.runtimeLabel), ["Claude Code", "Codex", "DeepSeek Harness"]);
-  assert.deepEqual(f.RUNTIMES, ["claude", "codex", "dsh", "grok", "cursor", "devin", "hermes", "agy", "pi", "copilot"]);
+  assert.deepEqual(f.RUNTIMES, ["claude", "codex", "dsh", "grok", "cursor", "devin", "hermes", "agy", "pi", "copilot", "codebuddy"]);
   assert.deepEqual(fallback("dsh"), ["low", "medium", "high", "max"]);
   assert.deepEqual(available("dsh", "deepseek-v4", { codex: { "deepseek-v4": ["low"] } }), fallback("dsh"));
   const runs = (id: string, endpoint: string | null = null, protocol: string | null = null) => {
@@ -251,7 +251,7 @@ test("grok_build_is_named_thinks_up_to_max_and_runs_on_xais_own_api_alone", () =
 
 test("cursor_is_named_last_sets_no_effort_and_runs_on_no_providers_key", () => {
   assert.equal(f.runtimeLabel("cursor"), "Cursor");
-  assert.deepEqual(f.RUNTIMES, ["claude", "codex", "dsh", "grok", "cursor", "devin", "hermes", "agy", "pi", "copilot"]);
+  assert.deepEqual(f.RUNTIMES, ["claude", "codex", "dsh", "grok", "cursor", "devin", "hermes", "agy", "pi", "copilot", "codebuddy"]);
   assert.deepEqual([f.efforts("cursor"), fallback("cursor")], [[], []]);
   assert.deepEqual(available("cursor", "composer-2", { codex: { "composer-2": ["low"] } }), []);
   assert.deepEqual(f.makerOf("composer-2"), ["cursor", "Cursor"]);
@@ -292,6 +292,14 @@ test("fills_and_counts", () => {
   assert.deepEqual(fallback("hermes"), []);
   assert.equal(f.runtimeLabel("agy"), "Antigravity CLI");
   assert.deepEqual(fallback("agy"), []);
+});
+
+test("CodeBuddy has its own labels and supported reasoning levels", () => {
+  assert.equal(f.runtimeLabel("codebuddy"), "CodeBuddy Code");
+  assert.equal(f.runtimeShort("codebuddy"), "CodeBuddy");
+  assert.ok(f.RUNTIMES.includes("codebuddy"));
+  assert.deepEqual(f.efforts("codebuddy"), ["minimal", "low", "medium", "high", "xhigh", "max"]);
+  assert.deepEqual(available("codebuddy", "model", { codebuddy: { model: ["low", "high"] } }), ["low", "high"]);
 });
 
 test("pi_is_named_pi_everywhere_and_thinks_up_to_max_its_model_clamping_it", () => {
