@@ -4,6 +4,7 @@
 import "base64"
 import "base_codec"
 import "js_json"
+import "sql_db"
 import "station_drivers"
 
 /// The full engine stays disabled until both engines can safely hand over a
@@ -43,7 +44,45 @@ fn codebuddy_confirmation_request(journal : CodebuddyJournal, format_number : (D
   Ok(request)
 }
 
-fn codebuddy_delivery_valid(delivery : CodebuddyDelivery) -> Bool {
+// The input frame is the exact UTF-8 JSON-RPC line to retry on this runner.
+// Check its identity and the outer runner queue bound before it is durable.
+fn codebuddy_input_frame_valid(input : js_json::JValue, id : String, text : String, expected_session : Option[String]) -> Bool {
+  let encoded = match codebuddy_journal_string(input.get("frame")) { Some(value) => value, None => return false }
+  if encoded.length() == 0 || encoded.length() > LIVE_RUNNER_MAX_WRITE_QUEUE_BYTES - 128 { return false }
+  let bytes = match base64::decode(encoded) { Ok(value) => value, Err(_) => return false }
+  if bytes.length() == 0 || bytes.length() > LIVE_RUNNER_MAX_WRITE_QUEUE_BYTES || base64::encode(bytes) != encoded { return false }
+  let frame = sql_db::decode_utf8_lossy_bytes(bytes)
+  if base64::encode(frame.to_bytes()) != encoded { return false }
+  let lines = frame.split("\n")
+  if lines.length() != 2 || lines[1] != "" { return false }
+  let request = match js_json::parse(lines[0]) {
+    Ok(js_json::JValue::Obj(fields)) => if fields.length() == 4 { js_json::JValue::Obj(fields) } else { return false }
+    _ => return false
+  }
+  if codebuddy_journal_string(request.get("jsonrpc")) != Some("2.0") ||
+  codebuddy_journal_string(request.get("id")) != Some(id) ||
+  codebuddy_journal_string(request.get("method")) != Some("session/prompt") { return false }
+  let params = match request.get("params") {
+    Some(js_json::JValue::Obj(fields)) => if fields.length() == 2 { js_json::JValue::Obj(fields) } else { return false }
+    _ => return false
+  }
+  let session = match codebuddy_journal_string(params.get("sessionId")) { Some(value) => value, None => return false }
+  if !station_drivers::is_valid_hermes_session_id(session) { return false }
+  match expected_session { Some(value) => if session != value { return false }, None => () }
+  let content = match params.get("prompt") {
+    Some(js_json::JValue::Arr(items)) => if items.length() == 1 { items[0] } else { return false }
+    _ => return false
+  }
+  match content {
+    js_json::JValue::Obj(fields) => if fields.length() != 2 { return false }
+    _ => return false
+  }
+  if codebuddy_journal_string(content.get("type")) != Some("text") { return false }
+  let sent = match codebuddy_journal_string(content.get("text")) { Some(value) => value, None => return false }
+  sent.ends_with(text)
+}
+
+fn codebuddy_delivery_valid(delivery : CodebuddyDelivery, expected_session : Option[String] = None) -> Bool {
   if delivery.kind != "header" && delivery.kind != "prompt" && delivery.kind != "inject" &&
   delivery.kind != "output" && delivery.kind != "cut-short" { return false }
   if delivery.body.to_bytes().length() > CODEBUDDY_COMMIT_BYTES { return false }
@@ -72,7 +111,7 @@ fn codebuddy_delivery_valid(delivery : CodebuddyDelivery) -> Bool {
   }
   match (delivery.kind, body.get("input")) {
     ("prompt", Some(js_json::JValue::Obj(fields))) | ("inject", Some(js_json::JValue::Obj(fields))) => {
-      if fields.length() != 3 { return false }
+      if fields.length() != 4 { return false }
       let input = js_json::JValue::Obj(fields)
       let id = match codebuddy_journal_string(input.get("id")) { Some(value) => value, None => return false }
       if (delivery.kind == "prompt" && (!id.starts_with("prompt:") || id.length() <= 7)) ||
@@ -84,7 +123,8 @@ fn codebuddy_delivery_valid(delivery : CodebuddyDelivery) -> Bool {
         let b = bytes[i].to_int() & 255
         if !((b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 95) { return false }
       }
-      if codebuddy_journal_string(input.get("text")) is None { return false }
+      let text = match codebuddy_journal_string(input.get("text")) { Some(value) => value, None => return false }
+      if !codebuddy_input_frame_valid(input, id, text, expected_session) { return false }
       match input.get("takeover") {
         Some(js_json::JValue::Bool(value)) => if delivery.kind == "prompt" && value { return false }
         _ => return false
@@ -109,6 +149,33 @@ fn codebuddy_delivery_valid(delivery : CodebuddyDelivery) -> Bool {
     _ => return false
   }
   true
+}
+
+// The parser checkpoint and the frame must name the same active request.
+fn codebuddy_delivery_matches_turn(delivery : CodebuddyDelivery, turn : js_json::JValue) -> Bool {
+  if delivery.kind != "prompt" && delivery.kind != "inject" { return true }
+  match (turn.get("busy"), turn.get("aborting")) {
+    (Some(js_json::JValue::Bool(true)), Some(js_json::JValue::Bool(false))) => ()
+    _ => return false
+  }
+  let body = match js_json::parse(delivery.body) { Ok(value) => value, Err(_) => return false }
+  let input = match body.get("input") { Some(value) => value, None => return false }
+  let id = match codebuddy_journal_string(input.get("id")) { Some(value) => value, None => return false }
+  match input.get("takeover") {
+    Some(js_json::JValue::Bool(takeover)) => {
+      if delivery.kind == "prompt" || takeover { return codebuddy_journal_string(turn.get("owner")) == Some(id) }
+      match turn.get("steering") {
+        Some(js_json::JValue::Arr(items)) => {
+          for i in 0..<items.length() {
+            if codebuddy_journal_string(Some(items[i])) == Some(id) { return true }
+          }
+          false
+        }
+        _ => false
+      }
+    }
+    _ => false
+  }
 }
 
 /// Bind an offset to one verified runner instance, not just a reusable runner
@@ -394,7 +461,7 @@ pub fn codebuddy_journal_decode(raw : String, transcript : String, session_id : 
       let kind = match codebuddy_journal_string(obj.get("kind")) { Some(v) => v, None => return Err("invalid CodeBuddy delivery") }
       let body = match codebuddy_journal_string(obj.get("body")) { Some(v) => v, None => return Err("invalid CodeBuddy delivery") }
       let item = CodebuddyDelivery::{ kind: kind, body: body }
-      if !codebuddy_delivery_valid(item) { return Err("invalid CodeBuddy delivery") }
+      if !codebuddy_delivery_valid(item, expected_session=Some(session_id)) || !codebuddy_delivery_matches_turn(item, turn) { return Err("invalid CodeBuddy delivery") }
       Some(item)
     }
     _ => return Err("invalid CodeBuddy delivery")
@@ -519,7 +586,11 @@ pub fn codebuddy_recover_append(port : CodebuddyJournalPort, journal : Codebuddy
 
 fn codebuddy_validate_next(port : CodebuddyJournalPort, journal : CodebuddyJournal, previous_size : Int64) -> Result[Unit, String] {
   if !codebuddy_runner_instance_valid(journal.runner_instance) || journal.previous_runner is Some(_) { return Err("invalid CodeBuddy runner instance") }
-  match journal.delivery { Some(item) => if !codebuddy_delivery_valid(item) { return Err("invalid CodeBuddy delivery") }, None => () }
+  let session = match codebuddy_journal_string(journal.checkpoint.state.get("session")) { Some(value) => value, None => return Err("invalid CodeBuddy parser identity") }
+  match journal.delivery {
+    Some(item) => if !codebuddy_delivery_valid(item, expected_session=Some(session)) || !codebuddy_delivery_matches_turn(item, journal.checkpoint.turn) { return Err("invalid CodeBuddy delivery") }
+    None => ()
+  }
   let current = match (port.load)() {
     Ok(v) => v
     Err(e) => return Err(e)

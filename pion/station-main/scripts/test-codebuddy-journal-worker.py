@@ -172,6 +172,67 @@ def main() -> None:
         assert frames(worker(delivery_dir))[0]["journal"]["delivery"] is None
         assert (delivery_dir / f"{session}.jsonl").read_bytes() == b"new"
 
+        input_dir = root / "input-delivery"
+        input_dir.mkdir()
+        user_text = "hello\n世界"
+        frame = (json.dumps({
+            "jsonrpc": "2.0", "id": "prompt:1", "method": "session/prompt",
+            "params": {"sessionId": session, "prompt": [{"type": "text", "text": "instructions\n" + user_text}]},
+        }, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
+        input_body = json.dumps({
+            "events": [], "line": None,
+            "input": {"id": "prompt:1", "text": user_text, "takeover": False, "frame": base64.b64encode(frame).decode()},
+            "outcome": None, "time": "1",
+        }, ensure_ascii=False, separators=(",", ":"))
+        input_journal = copy.deepcopy(delivered)
+        input_journal.update(transcript=str(input_dir / f"{session}.jsonl"), delivery={"kind": "prompt", "body": input_body})
+        input_journal["turn"] = {"busy": True, "aborting": False, "owner": "prompt:1", "steering": []}
+        writer = subprocess.Popen(
+            [str(binary), "--internal-codebuddy-journal", str(input_dir), session],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+        )
+        try:
+            assert writer.stdin is not None and writer.stdout is not None
+            readable, _, _ = select.select([writer.stdout], [], [], 10)
+            assert readable and json.loads(writer.stdout.readline())["op"] == "ready"
+            writer.stdin.write(encode(input_journal))
+            writer.stdin.flush()
+            readable, _, _ = select.select([writer.stdout], [], [], 10)
+            assert readable and json.loads(writer.stdout.readline())["op"] == "committed"
+            writer.kill()
+            writer.wait(timeout=30)
+        finally:
+            if writer.poll() is None:
+                writer.kill()
+                writer.wait(timeout=30)
+        recovered_input = frames(worker(input_dir))[0]["journal"]
+        recovered_body = json.loads(recovered_input["delivery"]["body"])
+        assert recovered_body["input"]["text"] == user_text
+        assert base64.b64decode(recovered_body["input"]["frame"], validate=True) == frame
+        assert frames(worker(input_dir, encode({"op": "confirm", "journal": recovered_input})))[1]["op"] == "confirmed"
+        assert (input_dir / f"{session}.jsonl").read_bytes() == b"new"
+
+        foreign_dir = root / "foreign-input"
+        foreign_dir.mkdir()
+        foreign_frame = json.loads(frame)
+        foreign_frame["params"]["sessionId"] = "other-session"
+        foreign_input = json.loads(input_body)
+        foreign_input["input"]["frame"] = base64.b64encode((json.dumps(foreign_frame, ensure_ascii=False, separators=(",", ":")) + "\n").encode()).decode()
+        foreign_journal = copy.deepcopy(input_journal)
+        foreign_journal.update(transcript=str(foreign_dir / f"{session}.jsonl"), delivery={"kind": "prompt", "body": json.dumps(foreign_input, ensure_ascii=False, separators=(",", ":"))})
+        refused = worker(foreign_dir, encode(foreign_journal))
+        assert refused.returncode != 0 and frames(refused)[-1]["op"] == "error"
+        assert not (foreign_dir / f"{session}.jsonl").exists()
+
+        mismatch_dir = root / "mismatched-owner"
+        mismatch_dir.mkdir()
+        mismatch = copy.deepcopy(input_journal)
+        mismatch["transcript"] = str(mismatch_dir / f"{session}.jsonl")
+        mismatch["turn"]["owner"] = "prompt:other"
+        refused = worker(mismatch_dir, encode(mismatch))
+        assert refused.returncode != 0 and frames(refused)[-1]["op"] == "error"
+        assert not (mismatch_dir / f"{session}.jsonl").exists()
+
         transition_dir = root / "transition"
         transition_dir.mkdir()
         predecessor = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE)
