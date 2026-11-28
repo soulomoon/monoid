@@ -301,6 +301,10 @@ int32_t sts_write_under_nofollow(
 // `CREATE_NEW` + `MoveFileExW(..., 0)` without `MOVEFILE_REPLACE_EXISTING` on Windows).
 // Returns: 0 on success, -7 on EEXIST, -5 on symlink/non-regular, -2 on ENOENT, -1 on IO error.
 int32_t sts_create_excl_under_nofollow(const char *root, const char *rel, int32_t mode);
+// Sync the existing parent of `rel` below a trusted root. The caller must make
+// all parent directories durable first. Returns -5 for an invalid parent path
+// and -8 where directory sync is not yet supported.
+int32_t sts_sync_parent_under_nofollow(const char *root, const char *rel);
 int32_t sts_write_at_under_nofollow(
     const char *root,
     const char *rel,

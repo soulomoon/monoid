@@ -3362,6 +3362,13 @@ int32_t sts_file_rw_close(int64_t handle) {
     return 1;
 }
 
+int32_t sts_sync_parent_under_nofollow(const char *root, const char *rel) {
+    (void)root;
+    (void)rel;
+    // The durability of directory handles is not yet verified on Windows.
+    return -8;
+}
+
 int32_t sts_create_excl_under_nofollow(const char *root, const char *rel, int32_t mode) {
     (void)mode;
     if (root == NULL || rel == NULL) return -1;
@@ -7784,6 +7791,18 @@ static int sts_open_dir_nofollow_walk(const char *root, const char *rel, int cre
     }
     close(dirfd);
     return -1;
+}
+
+int32_t sts_sync_parent_under_nofollow(const char *root, const char *rel) {
+    char leaf[512];
+    int dirfd = sts_open_dir_nofollow_walk(root, rel, 0, leaf, sizeof(leaf));
+    if (dirfd < 0) return -5;
+    int rc;
+    do {
+        rc = fsync(dirfd);
+    } while (rc < 0 && errno == EINTR);
+    int closed = close(dirfd);
+    return rc == 0 && closed == 0 ? 0 : -1;
 }
 
 void *sts_read_under_nofollow(

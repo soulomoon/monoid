@@ -2054,6 +2054,9 @@ int main(void) {
         assert(sts_write_under_nofollow(root_dir, "sub/a.txt", msg1, 6, 0, 0600, 0) == 1);
         assert(sts_write_under_nofollow(root_dir, "sub/a.txt", msg2, 6, 99, 0600, 1) == -2);
         assert(sts_write_under_nofollow(root_dir, "sub/a.txt", msg2, 6, 6, 0600, 1) == 1);
+        assert(sts_sync_parent_under_nofollow(root_dir, "sub/a.txt") == 0);
+        assert(sts_sync_parent_under_nofollow(root_dir, "../escape") == -5);
+        assert(sts_sync_parent_under_nofollow(root_dir, "missing/a.txt") == -5);
         // Same-offset retry and shorter overwrite at offset 0 with truncate_end=1.
         assert(sts_write_under_nofollow(root_dir, "sub/a.txt", msg2, 6, 6, 0600, 1) == 1);
         int64_t rlen = 0, rsz = 0;
@@ -2071,6 +2074,7 @@ int main(void) {
         assert(symlink("/etc/hosts", link_path) == 0);
         assert(sts_read_under_nofollow(root_dir, "sym.txt", 0, 16, &rlen, &rsz) == NULL);
         assert(sts_write_under_nofollow(root_dir, "sym.txt", msg1, 6, 0, 0600, 1) == 0);
+        assert(sts_sync_parent_under_nofollow(root_dir, "sym.txt/leaf") == -5);
         unlink(link_path);
         // FIFO leaf MUST fail immediately via O_NONBLOCK + !S_ISREG without hanging.
         char fifo_path[320];

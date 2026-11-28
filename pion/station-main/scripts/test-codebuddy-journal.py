@@ -25,6 +25,13 @@ def main() -> None:
                 raise AssertionError(f"{name}/{phase}: {result.stdout} {result.stderr}")
             return result
 
+        if os.name == "nt":
+            refused = run("unsupported", "seed", ok=False)
+            assert "directory sync failed or unsupported" in refused.stderr
+            assert (root / "unsupported" / "history.jsonl").read_bytes() == b"head"
+            print("CodeBuddy journal: Windows directory sync is unsupported and was refused")
+            return
+
         run("normal", "seed")
         history = root / "normal" / "history.jsonl"
         assert history.read_bytes() == b"headAB"
