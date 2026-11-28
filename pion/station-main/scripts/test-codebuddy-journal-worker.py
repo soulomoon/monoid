@@ -181,7 +181,8 @@ def main() -> None:
         }, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
         input_body = json.dumps({
             "events": [], "line": None,
-            "input": {"id": "prompt:1", "text": user_text, "takeover": False, "frame": base64.b64encode(frame).decode()},
+            "input": {"id": "prompt:1", "text": user_text, "takeover": False, "frame": base64.b64encode(frame).decode(),
+                      "handed": [{"thread": "701", "n": "101", "apart": False}], "carried": ["chat:smoke:carry-1"]},
             "outcome": None, "time": "1",
         }, ensure_ascii=False, separators=(",", ":"))
         input_journal = copy.deepcopy(delivered)
@@ -209,6 +210,8 @@ def main() -> None:
         recovered_body = json.loads(recovered_input["delivery"]["body"])
         assert recovered_body["input"]["text"] == user_text
         assert base64.b64decode(recovered_body["input"]["frame"], validate=True) == frame
+        assert recovered_body["input"]["handed"] == [{"thread": "701", "n": "101", "apart": False}]
+        assert recovered_body["input"]["carried"] == ["chat:smoke:carry-1"]
         assert frames(worker(input_dir, encode({"op": "confirm", "journal": recovered_input})))[1]["op"] == "confirmed"
         assert (input_dir / f"{session}.jsonl").read_bytes() == b"new"
 

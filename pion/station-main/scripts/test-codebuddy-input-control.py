@@ -97,7 +97,15 @@ def main() -> None:
         template = json.loads((seed / f".{session}.sf-journal").read_text())
         db_path = root / "receipts.db"
         with sqlite3.connect(db_path) as db:
-            db.executescript("CREATE TABLE sessions (key TEXT PRIMARY KEY); INSERT INTO sessions VALUES ('chat:smoke'); CREATE TABLE effects (name TEXT PRIMARY KEY);")
+            db.executescript("""
+                CREATE TABLE sessions (key TEXT PRIMARY KEY);
+                INSERT INTO sessions VALUES ('chat:smoke');
+                INSERT INTO sessions VALUES ('chat:other');
+                CREATE TABLE deliveries (thread INTEGER, n INTEGER, session TEXT, delivered_at INTEGER, PRIMARY KEY (thread, n, session));
+                CREATE TABLE letter_deliveries (thread INTEGER, n INTEGER, session TEXT, delivered_at INTEGER, PRIMARY KEY (thread, n, session));
+                INSERT INTO deliveries VALUES (701, 101, 'chat:smoke', NULL);
+                INSERT INTO letter_deliveries VALUES (702, 102, 'chat:smoke', NULL);
+            """)
 
         agent = "import sys,base64\nfor line in sys.stdin.buffer:\n print(base64.b64encode(line).decode(), flush=True)"
         runner = subprocess.Popen(
@@ -117,6 +125,8 @@ def main() -> None:
             }}) + "\n").encode()
             body = compact({"events": [], "line": None, "input": {
                 "id": "prompt:1", "text": text, "takeover": False, "frame": base64.b64encode(frame).decode(),
+                "handed": [{"thread": "701", "n": "101", "apart": False}, {"thread": "702", "n": "102", "apart": True}],
+                "carried": ["chat:smoke:carry-1"],
             }, "outcome": None, "time": "1"})
             history = (compact({"type": "user", "text": text}) + "\n").encode()
             transcript = journal_dir / f"{session}.jsonl"
@@ -168,16 +178,50 @@ def main() -> None:
                 return conn
 
             first = controller()
+            assert request(first, {"op": "carried_status"}) == {"op": "none"}
+            with sqlite3.connect(db_path) as db:
+                db.execute("UPDATE letter_deliveries SET session = 'chat:other'")
+            first.send({"op": "preflight"})
+            assert first.recv()["op"] == "error"
+            first.send({"op": "handed_status"})
+            assert first.recv()["op"] == "error"
+            with sqlite3.connect(db_path) as db:
+                assert db.execute("SELECT delivered_at FROM deliveries").fetchall() == [(None,)]
+                db.execute("UPDATE letter_deliveries SET session = 'chat:smoke'")
+                db.execute("UPDATE deliveries SET delivered_at = 5")
+            first.send({"op": "handed_status"})
+            assert first.recv()["op"] == "error"
+            with sqlite3.connect(db_path) as db:
+                db.execute("UPDATE deliveries SET delivered_at = NULL")
+            assert request(first, {"op": "handed_status"}) == {"op": "none"}
+            assert request(first, {"op": "preflight"}) == {"op": "none"}
             conn = connect(first)
             result = conn.until("writeResult")
             assert result == {"op": "writeResult", "seq": "1", "ok": True}
             assert request(first, {"op": "line", "generation": "1", "line": compact(result)}) == {"op": "apply", "revision": "1"}
+            with sqlite3.connect(db_path) as db:
+                db.execute("CREATE TRIGGER reject_letter BEFORE UPDATE ON letter_deliveries BEGIN SELECT RAISE(ABORT, 'injected failure'); END")
+            first.send({"op": "apply", "generation": "1", "revision": "1"})
+            assert first.recv()["op"] == "error"
+            with sqlite3.connect(db_path) as db:
+                assert db.execute("SELECT delivered_at FROM deliveries").fetchall() == [(None,)]
+                assert db.execute("SELECT delivered_at FROM letter_deliveries").fetchall() == [(None,)]
+                assert db.execute("SELECT COUNT(*) FROM codebuddy_carried_receipts").fetchone() == (0,)
+                assert db.execute("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'codebuddy_delivery_receipts'").fetchone() == (0,)
+                db.execute("DROP TRIGGER reject_letter")
             release = request(first, {"op": "apply", "generation": "1", "revision": "1"})
             assert release["op"] == "send"
             conn.send(release["line"])
             assert conn.until("writeReleased") == {"op": "writeReleased", "seq": "1"}
             with sqlite3.connect(db_path) as db:
-                assert db.execute("SELECT name FROM effects").fetchall() == [("input",)]
+                assert db.execute("SELECT delivered_at FROM deliveries").fetchall() == [(12345,)]
+                assert db.execute("SELECT delivered_at FROM letter_deliveries").fetchall() == [(12345,)]
+                assert db.execute("SELECT carried_id, runner_instance, revision FROM codebuddy_carried_receipts").fetchall() == [("chat:smoke:carry-1", instance, "1")]
+            first.send({"op": "preflight"})
+            assert first.recv()["op"] == "error"
+            assert request(first, {"op": "carried_status"}) == {"op": "confirm", "revision": "1"}
+            assert request(first, {"op": "handed_status"}) == {"op": "apply", "revision": "1"}
+            assert request(first, {"op": "carried_status", "session": "chat:other"}) == {"op": "none"}
             controllers[-1].kill()
             controllers[-1].wait(timeout=20)
             conn.close()
@@ -191,7 +235,9 @@ def main() -> None:
             assert request(second, {"op": "line", "generation": "1", "line": compact(result)}) == {"op": "apply", "revision": "1"}
             assert request(second, {"op": "apply", "generation": "1", "revision": "1"}) == {"op": "confirm", "revision": "1"}
             with sqlite3.connect(db_path) as db:
-                assert db.execute("SELECT name FROM effects").fetchall() == [("input",)]
+                assert db.execute("SELECT delivered_at FROM deliveries").fetchall() == [(12345,)]
+                assert db.execute("SELECT delivered_at FROM letter_deliveries").fetchall() == [(12345,)]
+                assert db.execute("SELECT carried_id, runner_instance, revision FROM codebuddy_carried_receipts").fetchall() == [("chat:smoke:carry-1", instance, "1")]
             assert worker({"op": "confirm", "journal": saved})[-1]["op"] == "confirmed"
             assert request(second, {"op": "confirmed", "generation": "1", "revision": "1"}) == {"op": "none"}
             assert worker()[0]["journal"]["delivery"] is None
