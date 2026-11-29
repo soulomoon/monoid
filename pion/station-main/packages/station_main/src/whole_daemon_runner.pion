@@ -1938,6 +1938,12 @@ pub struct PendingDbAck {
   pub wall_ms : Int64
 }
 
+/// A failed receipt read is either retryable or ambiguous and held for review.
+pub enum CodebuddyCarryCheckError {
+  Retry(String)
+  Hold(String)
+}
+
 /// Manages all live `stillfail-runner` child processes and active agent turns for `whole_daemon`.
 /// R6/R7 Invariant 2: Runner instances being stopped move into `draining[conn_id]` so old callbacks
 /// (including `by_spawn_ev -> conn_id`) NEVER collide with or overwrite a newer session instance,
@@ -1953,6 +1959,8 @@ pub struct LiveRunnerManager {
   pending_db_acks : Array[PendingDbAck]
   carried_prompt_ids : Map[String, Bool]
   restored_prompt_ids : Map[String, Bool]
+  mut codebuddy_carry_retry_at : Option[Int64]
+  mut codebuddy_carry_retry_delay_ms : Int64
   handover_carried_actors : Array[String]
   draining_stopping_ids : Map[String, Bool]
   draining_stop_sessions : Map[String, String]
@@ -1977,6 +1985,8 @@ pub fn LiveRunnerManager::new() -> LiveRunnerManager {
     pending_db_acks: [],
     carried_prompt_ids: Map::new(),
     restored_prompt_ids: Map::new(),
+    codebuddy_carry_retry_at: None,
+    codebuddy_carry_retry_delay_ms: 1000L,
     handover_carried_actors: [],
     draining_stopping_ids: Map::new(),
     draining_stop_sessions: Map::new(),
@@ -3171,23 +3181,28 @@ fn live_runner_all_handed_delivered_in_store(
   }
 }
 
-fn live_runner_codebuddy_carried_applied_in_store(core : station_whole::WholeCore, session_key : String, carried_id : String) -> Result[Bool, String] {
+fn codebuddy_carry_store_error(error : sql_db::SqlError) -> CodebuddyCarryCheckError {
+  // Domain validation uses -1; it must not be retried as an unavailable store.
+  if error.code < 0 { CodebuddyCarryCheckError::Hold(error.message) } else { CodebuddyCarryCheckError::Retry(error.message) }
+}
+
+fn live_runner_codebuddy_carried_applied_in_store(core : station_whole::WholeCore, session_key : String, carried_id : String) -> Result[Bool, CodebuddyCarryCheckError] {
   match core.store.require_open() {
     Ok(st) => match st.tx(fn(t : sql_db::Db) -> Result[Bool, sql_db::SqlError] { codebuddy_carried_applied_in_tx(t, session_key, carried_id) }) {
       Ok(value) => Ok(value)
-      Err(e) => Err(e.message)
+      Err(e) => Err(codebuddy_carry_store_error(e))
     }
-    Err(e) => Err(e)
+    Err(e) => Err(CodebuddyCarryCheckError::Retry(e))
   }
 }
 
-fn live_runner_codebuddy_handed_applied_in_store(core : station_whole::WholeCore, session_key : String, handed : Array[(Int64, Int64, Bool)]) -> Result[Bool, String] {
+fn live_runner_codebuddy_handed_applied_in_store(core : station_whole::WholeCore, session_key : String, handed : Array[(Int64, Int64, Bool)]) -> Result[Bool, CodebuddyCarryCheckError] {
   match core.store.require_open() {
     Ok(st) => match st.tx(fn(t : sql_db::Db) -> Result[Bool, sql_db::SqlError] { codebuddy_handed_applied_in_tx(t, session_key, handed) }) {
       Ok(value) => Ok(value)
-      Err(e) => Err(e.message)
+      Err(e) => Err(codebuddy_carry_store_error(e))
     }
-    Err(e) => Err(e)
+    Err(e) => Err(CodebuddyCarryCheckError::Retry(e))
   }
 }
 
@@ -8265,10 +8280,13 @@ pub fn LiveRunnerManager::tick(
     }
   }
   // R7 Item 5: Retry any deferred `pending_db_acks` (from transient SQLite errors after `UNIX_WRITE`).
-  let _ = self.retry_pending_db_acks_with(
+  let settled_acks = self.retry_pending_db_acks_with(
     fn(sk, h, w) { live_runner_mark_handed_in_store(core, sk, h, w) },
     fn() { let _ = self.sync_handover_state_with_ctx(ctx) },
   )
+  if self.codebuddy_carry_retry_due(now_ms) || (settled_acks > 0 && self.pending_prompts.length() > 0) {
+    self.restore_carried_pending_prompts(ctx, core, live_config_raw(core, ctx.cfg_raw), now_ms, wall_ms)
+  }
   // P1-2: Fail-open compaction deadline sweep across all actors.
   // Reclaims any stuck runner FIRST (moving it to `draining` so late Claude `result` / Codex
   // `turn/completed` frames are strictly isolated and NEVER end the next queued human turn!).
@@ -8810,8 +8828,9 @@ pub fn LiveRunnerManager::restore_carried_pending_prompts_into_hub(
   self : LiveRunnerManager,
   hub : station_sessions::SessionHub,
   is_already_delivered_fn~ : (String, Array[(Int64, Int64, Bool)]) -> Bool = fn(_sk, _h) { false },
-  codebuddy_carried_applied_fn~ : (String, String) -> Result[Bool, String] = fn(_sk, _id) { Err("CodeBuddy receipt check unavailable") },
-  codebuddy_handed_applied_fn~ : (String, Array[(Int64, Int64, Bool)]) -> Result[Bool, String] = fn(_sk, _h) { Err("CodeBuddy delivery check unavailable") },
+  codebuddy_carried_applied_fn~ : (String, String) -> Result[Bool, CodebuddyCarryCheckError] = fn(_sk, _id) { Err(CodebuddyCarryCheckError::Retry("CodeBuddy receipt check unavailable")) },
+  codebuddy_handed_applied_fn~ : (String, Array[(Int64, Int64, Bool)]) -> Result[Bool, CodebuddyCarryCheckError] = fn(_sk, _h) { Err(CodebuddyCarryCheckError::Retry("CodeBuddy delivery check unavailable")) },
+  now_ms~ : Int64 = 0L,
 ) -> Int {
   // R8 P1-2 defense-in-depth: skip any carried prompt ID already present in `pending_db_acks`
   // (its bytes were already written to the runner; only its SQLite `delivered_at` is pending).
@@ -8823,10 +8842,17 @@ pub fn LiveRunnerManager::restore_carried_pending_prompts_into_hub(
     }
   }
   let already_delivered_ids : Array[String] = []
+  let blocked_sessions : Map[String, Bool] = Map::new()
+  let mut retry_store = false
   let mut restored = 0
   for i in 0..<self.pending_prompts.length() {
     let cp = self.pending_prompts[i]
-    if self.restored_prompt_ids.get(cp.id) is Some(true) || ack_cids.get(cp.id) is Some(true) {
+    if blocked_sessions.get(cp.session_key) is Some(true) { continue }
+    if ack_cids.get(cp.id) is Some(true) {
+      if cp.runtime == "codebuddy" { blocked_sessions.set(cp.session_key, true) }
+      continue
+    }
+    if self.restored_prompt_ids.get(cp.id) is Some(true) {
       continue
     }
     if cp.runtime == "codebuddy" {
@@ -8838,7 +8864,10 @@ pub fn LiveRunnerManager::restore_carried_pending_prompts_into_hub(
         }
         Ok(false) => {
           // A legacy snapshot without tokens cannot prove whether Node sent it.
-          if cp.handed.length() == 0 { continue }
+          if cp.handed.length() == 0 {
+            blocked_sessions.set(cp.session_key, true)
+            continue
+          }
           match codebuddy_handed_applied_fn(cp.session_key, cp.handed) {
             Ok(true) => {
               self.restored_prompt_ids.set(cp.id, true)
@@ -8846,10 +8875,18 @@ pub fn LiveRunnerManager::restore_carried_pending_prompts_into_hub(
               continue
             }
             Ok(false) => ()
-            Err(_) => continue
+            Err(e) => {
+              if e is CodebuddyCarryCheckError::Retry(_) { retry_store = true }
+              blocked_sessions.set(cp.session_key, true)
+              continue
+            }
           }
         }
-        Err(_) => continue
+        Err(e) => {
+          if e is CodebuddyCarryCheckError::Retry(_) { retry_store = true }
+          blocked_sessions.set(cp.session_key, true)
+          continue
+        }
       }
     } else if cp.handed.length() > 0 && is_already_delivered_fn(cp.session_key, cp.handed) {
       self.restored_prompt_ids.set(cp.id, true)
@@ -8874,7 +8911,22 @@ pub fn LiveRunnerManager::restore_carried_pending_prompts_into_hub(
   if already_delivered_ids.length() > 0 {
     let _ = self.confirm_carried_prompt_ids(already_delivered_ids)
   }
+  if retry_store {
+    // timer: retry a failed local receipt read with bounded exponential backoff.
+    self.codebuddy_carry_retry_at = Some(now_ms + self.codebuddy_carry_retry_delay_ms)
+    if self.codebuddy_carry_retry_delay_ms < 30000L {
+      let next = self.codebuddy_carry_retry_delay_ms * 2L
+      self.codebuddy_carry_retry_delay_ms = if next > 30000L { 30000L } else { next }
+    }
+  } else {
+    self.codebuddy_carry_retry_at = None
+    self.codebuddy_carry_retry_delay_ms = 1000L
+  }
   restored
+}
+
+pub fn LiveRunnerManager::codebuddy_carry_retry_due(self : LiveRunnerManager, now_ms : Int64) -> Bool {
+  match self.codebuddy_carry_retry_at { Some(at) => now_ms >= at; None => false }
 }
 
 pub fn LiveRunnerManager::restore_carried_pending_prompts(
@@ -8886,6 +8938,8 @@ pub fn LiveRunnerManager::restore_carried_pending_prompts(
   wall_ms : Int64,
 ) -> Unit {
   if self.pending_prompts.length() == 0 {
+    self.codebuddy_carry_retry_at = None
+    self.codebuddy_carry_retry_delay_ms = 1000L
     return
   }
   let before_len = self.pending_prompts.length()
@@ -8895,15 +8949,22 @@ pub fn LiveRunnerManager::restore_carried_pending_prompts(
     codebuddy_carried_applied_fn=fn(sk, id) {
       match live_runner_codebuddy_carried_applied_in_store(core, sk, id) {
         Ok(value) => Ok(value)
-        Err(e) => { ctx.log("[live-runner] CodeBuddy carry receipt check failed: " + e); Err(e) }
+        Err(e) => {
+          match e { CodebuddyCarryCheckError::Retry(message) | CodebuddyCarryCheckError::Hold(message) => ctx.log("[live-runner] CodeBuddy carry receipt check failed: " + message) }
+          Err(e)
+        }
       }
     },
     codebuddy_handed_applied_fn=fn(sk, handed) {
       match live_runner_codebuddy_handed_applied_in_store(core, sk, handed) {
         Ok(value) => Ok(value)
-        Err(e) => { ctx.log("[live-runner] CodeBuddy delivery check failed: " + e); Err(e) }
+        Err(e) => {
+          match e { CodebuddyCarryCheckError::Retry(message) | CodebuddyCarryCheckError::Hold(message) => ctx.log("[live-runner] CodeBuddy delivery check failed: " + message) }
+          Err(e)
+        }
       }
     },
+    now_ms=now_ms,
   )
   if self.pending_prompts.length() < before_len {
     let _ = self.sync_handover_state_with_ctx(ctx)

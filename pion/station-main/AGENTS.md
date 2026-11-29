@@ -11,6 +11,8 @@ Standalone sibling Pion workspace (`pion.toml`) for the full Pion station binary
 - A CodeBuddy input delivery retains the exact validated ACP frame. Replay those bytes without rebuilding the prompt or its instructions.
 - Preflight CodeBuddy input delivery tokens and carry IDs under exclusive session ownership. Commit their SQLite changes with the delivery receipt. Keep carry receipts until the session is deleted.
 - CodeBuddy carry recovery holds prompts when receipt checks fail, token states are mixed or missing, or a legacy snapshot has neither tokens nor a carry receipt.
+- CodeBuddy carry recovery retries failed store reads with bounded backoff and holds later carried prompts in the same session. Before enabling it, also gate newly arriving work behind any unresolved carried prompt.
+- The generic handover importer tolerates malformed delivery tokens. CodeBuddy handover must preserve and reject malformed tokens rather than silently discard them.
 - CodeBuddy receipt helpers can commit a database effect and its event identity in one transaction. They do not restore in-memory actor state or deliver external notifications.
 - CodeBuddy tracked input must release the runner's receipt before clearing its journal delivery. A runner exit leaves input delivery uncertain; do not retry it on a new runner.
 - The CodeBuddy input controller orders runner replies, database receipts, and worker confirmation but is not wired to a live session. Its caller owns the runner's tracked-input protocol and verifies the runner instance on every connection.
