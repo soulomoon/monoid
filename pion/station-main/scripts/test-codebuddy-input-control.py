@@ -426,6 +426,19 @@ def main() -> None:
             assert view["phase"] == "working" and view["steps"][0]["id"] == "call:one"
             assert "/tmp/x" in view["steps"][0]["input"] and "hidden" not in view["steps"][0]["input"]
             assert len(applied["messages"]) == 2
+            second.send({"op": "wrong_view_connection", "journal": output})
+            assert second.recv()["op"] == "error"
+            assert live_frames(second, "poll") == []
+            assert request(second, {"op": "publish_view", "journal": output})["line"] == "published"
+            published = live_frames(second, "poll")
+            assert len(published) == 2 and published[0]["event"]["phase"] == "working"
+            assert published[1]["event"]["id"] == "call:one"
+            assert request(second, {"op": "publish_view", "journal": output})["line"] == "duplicate"
+            assert live_frames(second, "poll") == []
+            latest = live_frames(second, "subscribe")
+            assert latest[0]["steps"][0]["id"] == "call:one" and latest[0]["phase"]["elapsedMs"] == 98
+            assert "/tmp/x" in latest[0]["steps"][0]["input"] and "hidden" not in latest[0]["steps"][0]["input"]
+            assert latest[1]["type"] == "work"
             replayed = json.loads(request(second, {"op": "live_output", "journal": output})["line"])
             assert replayed == {**applied, "receipt": "already-applied"}
             restarted = controller()
@@ -438,9 +451,29 @@ def main() -> None:
                     db.execute(f"UPDATE codebuddy_live_snapshots SET {field} = ?", ("corrupt",))
                 restarted.send({"op": "live_output", "journal": output})
                 assert restarted.recv()["op"] == "error"
+                restarted.send({"op": "publish_view", "journal": output, "recovering": True})
+                assert restarted.recv()["op"] == "error"
                 with sqlite3.connect(db_path) as db:
                     db.execute(f"UPDATE codebuddy_live_snapshots SET {field} = ?", (original,))
+            assert json.loads(request(restarted, {"op": "actor_state"})["line"]) == {"revision": "0", "calls": []}
+            restarted.send({"op": "publish_view", "journal": output})
+            assert restarted.recv()["op"] == "error"
+            assert json.loads(request(restarted, {"op": "actor_state"})["line"]) == {"revision": "0", "calls": []}
+            assert live_frames(restarted, "subscribe") == []
+            assert request(restarted, {"op": "publish_view", "journal": output, "recovering": True})["line"] == "published"
+            recovered = live_frames(restarted, "poll")
+            assert len(recovered) == 2 and recovered[0]["steps"][0]["id"] == "call:one"
+            assert recovered[0]["phase"]["elapsedMs"] == 98 and recovered[1]["type"] == "work"
+            assert json.loads(request(restarted, {"op": "actor_state"})["line"]) == {"revision": "2", "calls": ["call:one"]}
+            assert request(restarted, {"op": "publish_view", "journal": output, "recovering": True})["line"] == "duplicate"
+            assert live_frames(restarted, "poll") == []
             assert worker({"op": "confirm", "journal": output})[-1]["op"] == "confirmed"
+            confirmed_output = worker()[0]["journal"]
+            restored_controller = controller()
+            assert live_frames(restored_controller, "subscribe") == []
+            assert request(restored_controller, {"op": "publish_view", "journal": confirmed_output, "recovering": True})["line"] == "published"
+            restored_view = live_frames(restored_controller, "poll")
+            assert len(restored_view) == 2 and restored_view[0]["steps"][0]["id"] == "call:one"
             conflict = copy.deepcopy(output)
             conflict["runnerOffset"] = "2"
             second.send({"op": "live_output", "journal": conflict})
