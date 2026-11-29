@@ -1,0 +1,164 @@
+// Begin a new session's durable history before releasing any prompt or
+// acknowledging startup output. Existing histories need separate recovery.
+import "nodepath"
+import "station_drivers"
+
+struct CodebuddyLaunchJournal {
+  conn_id : Int
+  profile_home : String
+  cwd : String
+  dirs : station_drivers::CodebuddyDirectories
+  sep : String
+  resumed : Bool
+  mut peer_verified : Bool
+  mut bootstrap : Option[CodebuddyJournalBootstrap]
+  mut failed : Bool
+}
+
+fn CodebuddyLaunchJournal::new(
+  conn_id : Int,
+  profile_home : String,
+  cwd : String,
+  env : Array[(String, String)],
+  resume : Option[String],
+  sep : String,
+) -> Result[CodebuddyLaunchJournal, String] {
+  let windows = sep == "\\"
+  let home = if windows { station_drivers::env_get_ci(env, "HOME") } else { station_drivers::env_get(env, "HOME") }
+  let config = if windows { station_drivers::env_get_ci(env, "CODEBUDDY_CONFIG_DIR") } else { station_drivers::env_get(env, "CODEBUDDY_CONFIG_DIR") }
+  let dirs = match (home, config) {
+    (Some(user_home), Some(dir)) => station_drivers::CodebuddyDirectories::{ user_home: user_home, config: dir }
+    _ => return Err("CodeBuddy launch directories are missing")
+  }
+  if conn_id <= 0 || !nodepath::is_absolute(sep, profile_home) || !nodepath::is_absolute(sep, cwd) ||
+  !nodepath::is_absolute(sep, dirs.user_home) || !nodepath::is_absolute(sep, dirs.config) {
+    return Err("invalid CodeBuddy launch directories")
+  }
+  for path in [profile_home, cwd, dirs.user_home, dirs.config] {
+    let bytes = path.to_bytes()
+    for i in 0..<bytes.length() { if bytes[i].to_int() == 0 { return Err("invalid CodeBuddy launch directories") } }
+  }
+  let resumed = match resume { Some(id) => id.length() > 0, None => false }
+  Ok(CodebuddyLaunchJournal::{
+    conn_id: conn_id, profile_home: profile_home, cwd: cwd, dirs: dirs, sep: sep,
+    resumed: resumed, peer_verified: false, bootstrap: None, failed: false,
+  })
+}
+
+fn CodebuddyLaunchJournal::start(
+  self : CodebuddyLaunchJournal,
+  conn_id : Int,
+  session_id : String,
+  runner_instance : String,
+  start_worker : (String, String, String) -> Result[Unit, String],
+) -> Result[Unit, String] {
+  if self.failed || self.conn_id != conn_id || !self.peer_verified || self.bootstrap is Some(_) {
+    return Err("CodeBuddy journal cannot start on this connection")
+  }
+  if self.resumed { return Err("existing CodeBuddy history requires recovery") }
+  let bootstrap = match CodebuddyJournalBootstrap::new(self.profile_home, session_id, runner_instance, self.cwd, self.dirs, self.sep) {
+    Ok(value) => value
+    Err(e) => return Err(e)
+  }
+  match start_worker(self.profile_home, session_id, runner_instance) {
+    Ok(_) => self.bootstrap = Some(bootstrap)
+    Err(e) => return Err(e)
+  }
+  Ok(())
+}
+
+enum CodebuddyBootstrapPhase {
+  Starting
+  WritingHeader
+  ConfirmingHeader
+  Ready
+}
+
+struct CodebuddyJournalBootstrap {
+  session_id : String
+  runner_instance : String
+  transcript : String
+  cwd : String
+  dirs : station_drivers::CodebuddyDirectories
+  sep : String
+  mut phase : CodebuddyBootstrapPhase
+  mut gate : Option[CodebuddyOutputGate]
+}
+
+fn CodebuddyJournalBootstrap::new(
+  profile_home : String,
+  session_id : String,
+  runner_instance : String,
+  cwd : String,
+  dirs : station_drivers::CodebuddyDirectories,
+  sep : String,
+) -> Result[CodebuddyJournalBootstrap, String] {
+  if !nodepath::is_absolute(sep, profile_home) || !codebuddy_runner_instance_valid(runner_instance) {
+    return Err("invalid CodeBuddy journal bootstrap identity")
+  }
+  let root = nodepath::join(sep, [profile_home, "codebuddy", "sessions"])
+  let location = match codebuddy_journal_location(root, session_id, sep) {
+    Ok(value) => value
+    Err(e) => return Err(e)
+  }
+  match codebuddy_session_header(session_id, cwd, dirs, sep) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  Ok(CodebuddyJournalBootstrap::{
+    session_id: session_id, runner_instance: runner_instance,
+    transcript: location.transcript, cwd: cwd, dirs: dirs, sep: sep,
+    phase: CodebuddyBootstrapPhase::Starting, gate: None,
+  })
+}
+
+/// Header delivery has no actor effects. Its confirmation only clears the
+/// worker's pending delivery after the header itself is durable.
+fn CodebuddyJournalBootstrap::on_event(
+  self : CodebuddyJournalBootstrap,
+  event : CodebuddyWorkerProcessEvent,
+  wall_ms : Int64,
+  format_number : (Double) -> String,
+  enqueue : (String) -> Result[Unit, String],
+  confirm : (Int64) -> Result[Unit, String],
+) -> Result[Unit, String] {
+  match (self.phase, event) {
+    (CodebuddyBootstrapPhase::Starting, CodebuddyWorkerProcessEvent::Ready(None, size)) if size == 0L => {
+      let checkpoint = CodebuddyTranscript::new(self.session_id, false).checkpoint()
+      let gate = match CodebuddyOutputGate::new(self.transcript, self.session_id, self.runner_instance, checkpoint, 0L, 0L, 0L) {
+        Ok(value) => value
+        Err(e) => return Err(e)
+      }
+      match gate.header(self.cwd, self.dirs, self.sep, wall_ms, format_number, enqueue) {
+        Ok(revision) if revision == 1L => ()
+        Ok(_) => return Err("unexpected CodeBuddy header revision")
+        Err(e) => return Err(e)
+      }
+      self.gate = Some(gate)
+      self.phase = CodebuddyBootstrapPhase::WritingHeader
+      Ok(())
+    }
+    (CodebuddyBootstrapPhase::WritingHeader, CodebuddyWorkerProcessEvent::Durable(revision, offset)) if revision == 1L && offset == 0L => {
+      let gate = match self.gate { Some(value) => value, None => return Err("CodeBuddy header gate is missing") }
+      let batch = match gate.durable(1L, 0L) { Ok(value) => value, Err(e) => return Err(e) }
+      if batch.kind != "header" || batch.events_json != "[]" || batch.source_line is Some(_) {
+        return Err("unexpected CodeBuddy header delivery")
+      }
+      match confirm(1L) { Ok(_) => (), Err(e) => return Err(e) }
+      self.phase = CodebuddyBootstrapPhase::ConfirmingHeader
+      Ok(())
+    }
+    (CodebuddyBootstrapPhase::ConfirmingHeader, CodebuddyWorkerProcessEvent::Confirmed(revision, offset)) if revision == 1L && offset == 0L => {
+      let gate = match self.gate { Some(value) => value, None => return Err("CodeBuddy header gate is missing") }
+      match gate.confirmed(1L, 0L) { Ok(_) => (), Err(e) => return Err(e) }
+      if !gate.is_idle() { return Err("CodeBuddy header remains pending") }
+      self.phase = CodebuddyBootstrapPhase::Ready
+      Ok(())
+    }
+    (_, CodebuddyWorkerProcessEvent::Failed(message)) => Err(message)
+    (_, CodebuddyWorkerProcessEvent::Exited(_)) => Err("CodeBuddy journal worker exited during startup")
+    (CodebuddyBootstrapPhase::Starting, CodebuddyWorkerProcessEvent::Ready(_, _)) |
+    (CodebuddyBootstrapPhase::Starting, CodebuddyWorkerProcessEvent::Recovery(_, _)) => Err("existing CodeBuddy history requires recovery")
+    _ => Err("unexpected CodeBuddy journal startup event")
+  }
+}

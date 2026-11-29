@@ -2115,6 +2115,8 @@ pub struct LiveRunnerManager {
   by_conn_id : Map[Int, String]
   by_spawn_ev : Map[Int64, Int]
   codebuddy_workers : CodebuddyWorkerPool
+  codebuddy_launch_journals : Map[String, CodebuddyLaunchJournal]
+  mut codebuddy_worker_executable : Option[String]
   codebuddy_pending_open : Map[String, CodebuddyPendingOpen]
   pending_end_turns : Map[String, ManagerPendingEndTurn]
   pending_compact_write : Map[String, String]
@@ -2147,6 +2149,8 @@ pub fn LiveRunnerManager::new() -> LiveRunnerManager {
     by_conn_id: Map::new(),
     by_spawn_ev: Map::new(),
     codebuddy_workers: CodebuddyWorkerPool::new(),
+    codebuddy_launch_journals: Map::new(),
+    codebuddy_worker_executable: None,
     codebuddy_pending_open: Map::new(),
     pending_end_turns: Map::new(),
     pending_compact_write: Map::new(),
@@ -4983,6 +4987,48 @@ fn live_runner_complete_acp_open(
   false
 }
 
+fn LiveRunnerManager::start_codebuddy_journal(
+  self : LiveRunnerManager,
+  ctx : DaemonCtx,
+  sess : LiveRunnerSession,
+  info : station_drivers::RunnerInfo,
+) -> Result[Unit, String] {
+  if sess.stopping || sess.detached_for_handover || ctx.is_stopping() ||
+  self.codebuddy_held_sessions.get(sess.session_key) is Some(true) ||
+  !live_runner_codebuddy_ready_verified(sess, info, ctx.data, ctx.sep) {
+    return Err("CodeBuddy runner ownership is not ready")
+  }
+  let journal = match self.codebuddy_launch_journals.get(sess.session_key) {
+    Some(value) => value
+    None => return Err("CodeBuddy launch history context is missing")
+  }
+  let session_id = match sess.runtime_session_id { Some(value) => value, None => return Err("CodeBuddy session ID is missing") }
+  let instance = match codebuddy_runner_instance(info.id, info.runner_pid, info.started_at) {
+    Ok(value) => value
+    Err(e) => return Err(e)
+  }
+  let executable = match self.codebuddy_worker_executable {
+    Some(value) => value
+    None => {
+      let argv = host_shim::args()
+      let argv0 = if argv.length() > 0 { argv[0] } else { "" }
+      // sync: resolve the current executable once for the first journal worker.
+      let resolved = resolve_self_executable_with(
+        argv0, match station_sys::getcwd() { Some(value) => value, None => "" },
+        station_sys::env_get("PATH"), ctx.sep, station_sys::os_name(), station_sys::realpath, station_sys::is_executable,
+      )
+      let value = match resolved { Some(path) => path, None => return Err("CodeBuddy journal executable is unavailable") }
+      self.codebuddy_worker_executable = Some(value)
+      value
+    }
+  }
+  let pool = self.codebuddy_workers
+  let key = sess.session_key
+  journal.start(sess.conn_id, session_id, instance, fn(home, id, runner) {
+    pool.start_profile(key, executable, home, id, runner, ctx.sep)
+  })
+}
+
 /// The runner retains the opening response while SQLite is unavailable. A
 /// successful identity transaction completes opening; the journal still holds
 /// stdout acknowledgement and the first prompt.
@@ -5009,6 +5055,10 @@ fn LiveRunnerManager::retry_codebuddy_open(
     CodebuddyOpenDecision::Wait(_) => return
   }
   sess.runtime_session_id = Some(id)
+  match self.start_codebuddy_journal(ctx, sess, info) {
+    Ok(_) => ()
+    Err(e) => { self.hold_codebuddy_runner_open(ctx, core, sess, sock_id, e); return }
+  }
   let keep : Option[Int64] = if sess.current_turn_id is Some(_) || sess.pending_end_turn is Some(_) {
     Some(sess.turn_start_out_offset)
   } else if sess.adopted_instance_id is Some(_) {
@@ -5228,7 +5278,13 @@ fn live_runner_handle_agent_line(
             match mgr.begin_codebuddy_open_with(sess.session_key, sess.conn_id, sess.runtime_session_id, sid, now_ms, fn(value) {
               codebuddy_record_open(core, sess.session_key, sess.profile_id, value, wall_ms)
             }) {
-              CodebuddyOpenDecision::Ready(value) => sess.runtime_session_id = Some(value)
+              CodebuddyOpenDecision::Ready(value) => {
+                sess.runtime_session_id = Some(value)
+                match mgr.start_codebuddy_journal(ctx, sess, info) {
+                  Ok(_) => ()
+                  Err(e) => { mgr.hold_codebuddy_runner_open(ctx, core, sess, sock_id, e); return }
+                }
+              }
               CodebuddyOpenDecision::Wait(message) | CodebuddyOpenDecision::Hold(message) => {
                 if message.length() > 0 { ctx.log("[live-runner] CodeBuddy session opening held: " + message) }
                 return
@@ -6400,6 +6456,22 @@ fn LiveRunnerManager::dispatch_prompt(
     None => ()
   }
 
+  if rt_kind is station_drivers::RuntimeKind::Codebuddy &&
+  (self.codebuddy_launch_journals.contains(session_key) || self.codebuddy_workers.by_session.contains(session_key)) {
+    // Preserve the taken work before updating launch notes or other state.
+    if turn_kind == "resume" {
+      actor.push_queue_with_meta(station_sessions::ActorWork::Resume(prompt_text), delivery_meta)
+    } else if is_internal_prompt {
+      actor.push_queue_with_meta(station_sessions::ActorWork::InternalPrompt(prompt_text), delivery_meta)
+    } else {
+      actor.push_queue_with_meta(station_sessions::ActorWork::Prompt(prompt_text), delivery_meta)
+    }
+    actor.phase = station_sessions::ActorPhase::Idle
+    self.hold_codebuddy_connection(core.agents.hub, session_key, row.runtime)
+    ctx.log("[live-runner] CodeBuddy history ownership has not been released for " + session_key)
+    return
+  }
+
   if self.active_count() >= LIVE_RUNNER_MAX_CONCURRENT {
     fail_before_spawn("max concurrent live runners reached")
     return
@@ -6468,6 +6540,15 @@ fn LiveRunnerManager::dispatch_prompt(
       return
     }
   }
+
+  // Capture exactly the profile and account directories used by this
+  // process; a later configuration reload must not change its history.
+  let codebuddy_journal : Option[CodebuddyLaunchJournal] = if rt_kind is station_drivers::RuntimeKind::Codebuddy {
+    match CodebuddyLaunchJournal::new(self.next_conn_id, profile.home, cwd, spec.env, rt_sid_opt, ctx.sep) {
+      Ok(value) => Some(value)
+      Err(e) => { fail_before_spawn(e); return }
+    }
+  } else { None }
 
   // Security (P0-2): Pass ONLY `spec.env` built by `station_drivers` — never globally inject
   // `STILLFAIL_MCP_TOKEN` or `STILLFAIL_MCP_URL` for non-Claude runtimes.
@@ -6623,6 +6704,7 @@ fn LiveRunnerManager::dispatch_prompt(
       self.sessions.set(session_key, sess)
       self.by_conn_id.set(cid, session_key)
       self.by_spawn_ev.set(ev_id, cid)
+      match codebuddy_journal { Some(value) => self.codebuddy_launch_journals.set(session_key, value), None => () }
       actor.has_process = true
       ctx.log("[live-runner] spawned runner " + rid + " (ev=" + ev_id.to_string() + ") for " + session_key)
     }
@@ -6635,6 +6717,55 @@ pub fn LiveRunnerManager::handle_codebuddy_worker_sys_event(
   sev : station_sys::SysEvent,
 ) -> Bool {
   self.codebuddy_workers.handle_sys_event(ev_id, sev)
+}
+
+/// Only the matching session and connection can consume these worker events.
+/// A failure retains the session and stops the worker without acknowledging
+/// any runner output or delivering a prompt.
+fn LiveRunnerManager::drive_codebuddy_journal_events(
+  self : LiveRunnerManager,
+  ctx : DaemonCtx,
+  core : station_whole::WholeCore,
+  session_key : String,
+  wall_ms : Int64,
+) -> Unit {
+  let pool = self.codebuddy_workers
+  while true {
+    let event = match pool.take_event(session_key) { Some(value) => value, None => break }
+    let exited = event is CodebuddyWorkerProcessEvent::Exited(_)
+    match (self.codebuddy_launch_journals.get(session_key), self.sessions.get(session_key)) {
+      (Some(launch), Some(sess)) if !launch.failed && launch.conn_id == sess.conn_id => {
+        let result = match launch.bootstrap {
+          Some(bootstrap) => bootstrap.on_event(
+            event, wall_ms, js_json::num_text,
+            fn(raw) { pool.enqueue(session_key, raw) },
+            fn(revision) { pool.confirm_delivery(session_key, revision) },
+          )
+          None => Err("CodeBuddy journal started without its session")
+        }
+        match result {
+          Ok(_) => match launch.bootstrap {
+            Some(bootstrap) if bootstrap.phase is CodebuddyBootstrapPhase::Ready => ctx.log("[live-runner] CodeBuddy history header is durable for " + session_key)
+            _ => ()
+          }
+          Err(e) => {
+            launch.failed = true
+            pool.abort(session_key)
+            self.hold_codebuddy_runner_open(ctx, core, sess, live_runner_sock_of(sess.phase), e)
+          }
+        }
+      }
+      (Some(launch), Some(_)) if launch.failed => ()
+      (launch, Some(sess)) => {
+        match launch { Some(value) => value.failed = true, None => () }
+        pool.abort(session_key)
+        self.hold_codebuddy_runner_open(ctx, core, sess, live_runner_sock_of(sess.phase), "journal event has no matching owner")
+      }
+      (Some(launch), None) => { launch.failed = true; pool.abort(session_key) }
+      (None, None) => pool.abort(session_key)
+    }
+    if exited { let _ = pool.release(session_key) }
+  }
 }
 
 /// Full shutdown aborts journal workers, then waits for both the pipe EOF and
@@ -6698,7 +6829,14 @@ pub fn LiveRunnerManager::handle_sys_event(
   now_ms : Int64,
   wall_ms : Int64,
 ) -> Bool {
-  if self.handle_codebuddy_worker_sys_event(ev_id, sev) { return true }
+  let worker_session = self.codebuddy_workers.session_for_event(ev_id)
+  if self.handle_codebuddy_worker_sys_event(ev_id, sev) {
+    match worker_session {
+      Some(key) => self.drive_codebuddy_journal_events(ctx, core, key, wall_ms)
+      None => ()
+    }
+    return true
+  }
   let cid = match self.by_spawn_ev.get(ev_id) {
     Some(c) => c
     None => return false
@@ -6969,6 +7107,13 @@ fn LiveRunnerManager::hold_codebuddy_runner_open(
   reason : String,
 ) -> Unit {
   if sock_id >= 0L { live_runner_close_sock(ctx, sess.conn_id, sock_id) }
+  match self.codebuddy_launch_journals.get(sess.session_key) {
+    Some(launch) if launch.conn_id == sess.conn_id => {
+      launch.failed = true
+      self.codebuddy_workers.abort(sess.session_key)
+    }
+    _ => ()
+  }
   sess.phase = LiveRunnerPhase::Exited
   self.by_conn_id.remove(sess.conn_id)
   self.hold_codebuddy_connection(core.agents.hub, sess.session_key, sess.runtime_str)
@@ -7069,6 +7214,13 @@ pub fn LiveRunnerManager::handle_role_done(
                   if usid < 0L || !same_spawn || !live_runner_open_peer_verified(sess.runtime_kind, info.runner_pid, v) {
                     self.hold_codebuddy_runner_open(ctx, core, sess, usid, "runner identity could not be verified")
                     return true
+                  }
+                  match self.codebuddy_launch_journals.get(skey) {
+                    Some(journal) if journal.conn_id == sess.conn_id && !journal.failed => journal.peer_verified = true
+                    _ => {
+                      self.hold_codebuddy_runner_open(ctx, core, sess, usid, "launch history context is missing")
+                      return true
+                    }
                   }
                 }
                 if usid >= 0L {

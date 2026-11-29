@@ -44,6 +44,13 @@ def main() -> None:
         assert "manager routing, ownership, and exit passed" in pool.stdout
         assert (root / "pool-a.jsonl").read_bytes() == b"pool"
         assert (root / "codebuddy" / "sessions" / ".pool-profile.sf-lock").is_file()
+        bootstrap_dir = root / "codebuddy" / "sessions"
+        bootstrap_header = json.loads((bootstrap_dir / "bootstrap-session.jsonl").read_text())
+        assert bootstrap_header["type"] == "session" and bootstrap_header["id"] == "bootstrap-session"
+        assert bootstrap_header["codebuddyUserHome"] == str(root) and bootstrap_header["codebuddyConfig"] == str(root)
+        bootstrap_checkpoint = json.loads((bootstrap_dir / ".bootstrap-session.sf-journal").read_text())
+        assert bootstrap_checkpoint["revision"] == "1" and bootstrap_checkpoint["runnerOffset"] == "0"
+        assert bootstrap_checkpoint["pending"] is None and bootstrap_checkpoint["delivery"] is None
         pool_journal = json.loads((root / ".pool-a.sf-journal").read_text())
         assert pool_journal["revision"] == "1" and pool_journal["delivery"] is None
         reopened = subprocess.run(
