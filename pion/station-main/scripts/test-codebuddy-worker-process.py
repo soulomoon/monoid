@@ -49,7 +49,7 @@ def main() -> None:
         assert bootstrap_header["type"] == "session" and bootstrap_header["id"] == "bootstrap-session"
         assert bootstrap_header["codebuddyUserHome"] == str(root) and bootstrap_header["codebuddyConfig"] == str(root)
         bootstrap_checkpoint = json.loads((bootstrap_dir / ".bootstrap-session.sf-journal").read_text())
-        init = b'{"jsonrpc":"2.0","id":"init","result":{}}\n'
+        init = b'{"jsonrpc":"2.0","id":"init","result":{"label":"\\ud800"}}\n'
         opened = b'{"jsonrpc":"2.0","id":"open","result":{"sessionId":"bootstrap-session"}}\n'
         assert bootstrap_checkpoint["revision"] == "3" and bootstrap_checkpoint["runnerOffset"] == str(len(init + opened))
         assert bootstrap_checkpoint["pending"] is None and bootstrap_checkpoint["delivery"] is None
