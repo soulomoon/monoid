@@ -13,7 +13,8 @@ Standalone sibling Pion workspace (`pion.toml`) for the full Pion station binary
 - CodeBuddy carry recovery holds prompts when receipt checks fail, token states are mixed or missing, or a legacy snapshot has neither tokens nor a carry receipt.
 - CodeBuddy carry recovery holds the actor and queues newer input until earlier carries are known; transient store errors retry with bounded backoff. Before enabling it, persist work received during the hold across another handover and reconcile runner writes that predate the hold.
 - CodeBuddy handover preserves malformed delivery tokens and holds the affected session. A Node successor must not take that held input until it can preserve the same evidence.
-- Live-runner intake reads disk before persisting early launcher state and refuses conflicting CodeBuddy carry copies or order. Reconcile other handover fields and pending DB acknowledgements across both sources before enabling CodeBuddy handover.
+- Live-runner intake reads disk before persisting early launcher state, refuses conflicting CodeBuddy carries and acknowledgements, and deduplicates identical acknowledgements. Reconcile the other handover fields across both sources before enabling CodeBuddy handover.
+- Before enabling CodeBuddy, bind every legacy pending acknowledgement to its actual session runtime and a durable input receipt; generic runner socket completion does not prove that CodeBuddy received the input.
 - Carry recovery verifies each prompt's runtime against its session in the store, holding unknown or mismatched identities and retrying transient lookup errors.
 - CodeBuddy receipt helpers can commit a database effect and its event identity in one transaction. They do not restore in-memory actor state or deliver external notifications.
 - CodeBuddy tracked input must release the runner's receipt before clearing its journal delivery. A runner exit leaves input delivery uncertain; do not retry it on a new runner.
