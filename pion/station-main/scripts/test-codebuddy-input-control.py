@@ -264,6 +264,18 @@ def main() -> None:
                 assert db.execute("SELECT COUNT(*) FROM codebuddy_prompt_checkpoints").fetchone() == (0,)
                 assert db.execute("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'codebuddy_delivery_receipts'").fetchone() == (0,)
                 db.execute("DROP TRIGGER ignore_checkpoint")
+                db.execute("CREATE TABLE codebuddy_delivery_receipts (session_key TEXT PRIMARY KEY REFERENCES sessions(key) ON DELETE CASCADE, runner_instance TEXT NOT NULL, revision TEXT NOT NULL, digest TEXT NOT NULL, previous_runner TEXT)")
+                db.execute("CREATE TRIGGER ignore_receipt BEFORE INSERT ON codebuddy_delivery_receipts BEGIN SELECT RAISE(IGNORE); END")
+            first.send({"op": "apply", "generation": "1", "revision": "1"})
+            assert first.recv()["op"] == "error"
+            with sqlite3.connect(db_path) as db:
+                assert db.execute("SELECT delivered_at FROM deliveries").fetchall() == [(None,)]
+                assert db.execute("SELECT delivered_at FROM letter_deliveries").fetchall() == [(None,)]
+                assert db.execute("SELECT COUNT(*) FROM codebuddy_carried_receipts").fetchone() == (0,)
+                assert db.execute("SELECT COUNT(*) FROM codebuddy_prompt_events").fetchone() == (0,)
+                assert db.execute("SELECT COUNT(*) FROM codebuddy_delivery_receipts").fetchone() == (0,)
+                db.execute("DROP TRIGGER ignore_receipt")
+                db.execute("DROP TABLE codebuddy_delivery_receipts")
                 db.execute("INSERT INTO codebuddy_prompt_checkpoints VALUES ('chat:smoke', ?)", ("0" * 64,))
             first.send({"op": "apply", "generation": "1", "revision": "1"})
             assert first.recv()["op"] == "error"
