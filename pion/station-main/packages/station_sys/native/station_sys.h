@@ -301,21 +301,6 @@ int32_t sts_write_under_nofollow(
 // `CREATE_NEW` + `MoveFileExW(..., 0)` without `MOVEFILE_REPLACE_EXISTING` on Windows).
 // Returns: 0 on success, -7 on EEXIST, -5 on symlink/non-regular, -2 on ENOENT, -1 on IO error.
 int32_t sts_create_excl_under_nofollow(const char *root, const char *rel, int32_t mode);
-// Create or open each directory under an already durable, trusted root without
-// following child symlinks. Sync each directory and its parent before success.
-// Returns -5 for an invalid path and -8 where directory sync is unsupported.
-int32_t sts_mkdirs_durable_under_nofollow(const char *root, const char *rel, int32_t mode);
-// Sync the existing parent of `rel` below a trusted root. The caller must make
-// all parent directories durable first. Returns -5 for an invalid parent path
-// and -8 where directory sync is not yet supported.
-int32_t sts_sync_parent_under_nofollow(const char *root, const char *rel);
-// Hold an advisory lock on a private regular leaf below a trusted root.
-// Do not remove the lock file. Returns 0 when busy and -1 on error.
-int64_t sts_flock_try_under_nofollow(const char *root, const char *rel);
-// Write and sync a private temporary file, then replace a regular leaf under
-// the anchored parent. The caller owns the leaf and must sync the parent.
-int32_t sts_replace_atomic_under_nofollow(
-    const char *root, const char *rel, const uint8_t *data, int64_t len, int32_t mode);
 int32_t sts_write_at_under_nofollow(
     const char *root,
     const char *rel,

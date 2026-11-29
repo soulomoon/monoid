@@ -693,10 +693,6 @@ static void test_win_utimes_now(void) {
 
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
-    assert(sts_replace_atomic_under_nofollow("C:\\tmp", "state", (const uint8_t *)"x", 1, 0600) == -8);
-    assert(sts_mkdirs_durable_under_nofollow("C:\\tmp", "codebuddy\\sessions", 0700) == -8);
-    assert(sts_sync_parent_under_nofollow("C:\\tmp", "state") == -8);
-    assert(sts_flock_try_under_nofollow("C:\\tmp", "lock") == -1);
     test_win_fs_watch();
     test_win_flock();
     test_win_proc_and_pty();
@@ -2053,58 +2049,17 @@ int main(void) {
         char root_dir[256];
         snprintf(root_dir, sizeof(root_dir), "/tmp/sts-nofollow-%d", (int)getpid());
         assert(sts_mkdir_p(root_dir) == 1);
-        char private_dir[320], private_sessions[384], missing_dir[320], dir_link[320];
-        snprintf(private_dir, sizeof(private_dir), "%s/private", root_dir);
-        snprintf(private_sessions, sizeof(private_sessions), "%s/private/sessions", root_dir);
-        snprintf(missing_dir, sizeof(missing_dir), "%s/must-not-exist", root_dir);
-        snprintf(dir_link, sizeof(dir_link), "%s/directory-link", root_dir);
-        assert(sts_mkdirs_durable_under_nofollow(root_dir, "private/sessions", 0700) == 0);
-        assert(sts_mkdirs_durable_under_nofollow(root_dir, "private/sessions", 0700) == 0);
-        struct stat private_st;
-        assert(stat(private_dir, &private_st) == 0 && S_ISDIR(private_st.st_mode) && (private_st.st_mode & 077) == 0);
-        assert(stat(private_sessions, &private_st) == 0 && S_ISDIR(private_st.st_mode) && (private_st.st_mode & 077) == 0);
-        assert(sts_mkdirs_durable_under_nofollow(root_dir, "must-not-exist/../escape", 0700) == -5);
-        assert(stat(missing_dir, &private_st) != 0 && errno == ENOENT);
-        assert(sts_mkdirs_durable_under_nofollow(root_dir, "private//sessions", 0700) == -5);
-        assert(sts_mkdirs_durable_under_nofollow(root_dir, "/absolute", 0700) == -5);
-        assert(sts_mkdirs_durable_under_nofollow(root_dir, "private/", 0700) == -5);
-        assert(symlink("/tmp", dir_link) == 0);
-        assert(sts_mkdirs_durable_under_nofollow(root_dir, "directory-link/escape", 0700) == -5);
-        assert(sts_mkdirs_durable_under_nofollow(dir_link, "escape", 0700) == -5);
-        assert(unlink(dir_link) == 0);
-        assert(rmdir(private_sessions) == 0 && rmdir(private_dir) == 0);
         const uint8_t msg1[] = "hello ";
         const uint8_t msg2[] = "world!";
         assert(sts_write_under_nofollow(root_dir, "sub/a.txt", msg1, 6, 0, 0600, 0) == 1);
         assert(sts_write_under_nofollow(root_dir, "sub/a.txt", msg2, 6, 99, 0600, 1) == -2);
         assert(sts_write_under_nofollow(root_dir, "sub/a.txt", msg2, 6, 6, 0600, 1) == 1);
-        assert(sts_sync_parent_under_nofollow(root_dir, "sub/a.txt") == 0);
-        assert(sts_sync_parent_under_nofollow(root_dir, "../escape") == -5);
-        assert(sts_sync_parent_under_nofollow(root_dir, "missing/a.txt") == -5);
-        assert(sts_replace_atomic_under_nofollow(root_dir, "sub/state", msg1, 6, 0600) == 0);
-        assert(sts_replace_atomic_under_nofollow(root_dir, "sub/state", msg2, 6, 0600) == 0);
-        assert(sts_sync_parent_under_nofollow(root_dir, "sub/state") == 0);
-        assert(sts_replace_atomic_under_nofollow(root_dir, "../escape", msg1, 6, 0600) == -5);
-        int64_t lock1 = sts_flock_try_under_nofollow(root_dir, "sub/lock");
-        assert(lock1 > 0);
-        assert(sts_flock_try_under_nofollow(root_dir, "sub/lock") == 0);
-        assert(sts_flock_unlock(lock1) == 1);
-        int64_t lock2 = sts_flock_try_under_nofollow(root_dir, "sub/lock");
-        assert(lock2 > 0 && sts_flock_unlock(lock2) == 1);
-        assert(sts_flock_try_under_nofollow(root_dir, "../escape") == -1);
-        char state_file[320];
-        snprintf(state_file, sizeof(state_file), "%s/sub/state", root_dir);
-        struct stat state_stat;
-        assert(stat(state_file, &state_stat) == 0 && (state_stat.st_mode & 0777) == 0600);
         // Same-offset retry and shorter overwrite at offset 0 with truncate_end=1.
         assert(sts_write_under_nofollow(root_dir, "sub/a.txt", msg2, 6, 6, 0600, 1) == 1);
         int64_t rlen = 0, rsz = 0;
         void *rbuf = sts_read_under_nofollow(root_dir, "sub/a.txt", 0, 64, &rlen, &rsz);
         assert(rbuf != NULL && rlen == 12 && rsz == 12);
         assert(memcmp(rbuf, "hello world!", 12) == 0);
-        sts_free(rbuf);
-        rbuf = sts_read_under_nofollow(root_dir, "sub/state", 0, 64, &rlen, &rsz);
-        assert(rbuf != NULL && rlen == 6 && rsz == 6 && memcmp(rbuf, "world!", 6) == 0);
         sts_free(rbuf);
         assert(sts_write_under_nofollow(root_dir, "sub/a.txt", (const uint8_t *)"hi", 2, 0, 0600, 1) == 1);
         rbuf = sts_read_under_nofollow(root_dir, "sub/a.txt", 0, 64, &rlen, &rsz);
@@ -2116,11 +2071,6 @@ int main(void) {
         assert(symlink("/etc/hosts", link_path) == 0);
         assert(sts_read_under_nofollow(root_dir, "sym.txt", 0, 16, &rlen, &rsz) == NULL);
         assert(sts_write_under_nofollow(root_dir, "sym.txt", msg1, 6, 0, 0600, 1) == 0);
-        assert(sts_sync_parent_under_nofollow(root_dir, "sym.txt/leaf") == -5);
-        assert(sts_replace_atomic_under_nofollow(root_dir, "sym.txt", msg1, 6, 0600) == -5);
-        assert(sts_replace_atomic_under_nofollow(root_dir, "sym.txt/leaf", msg1, 6, 0600) == -5);
-        assert(sts_flock_try_under_nofollow(root_dir, "sym.txt") == -1);
-        assert(sts_flock_try_under_nofollow(root_dir, "sym.txt/leaf") == -1);
         unlink(link_path);
         // FIFO leaf MUST fail immediately via O_NONBLOCK + !S_ISREG without hanging.
         char fifo_path[320];
@@ -2133,10 +2083,6 @@ int main(void) {
         snprintf(sub_file, sizeof(sub_file), "%s/sub/a.txt", root_dir);
         snprintf(sub_dir, sizeof(sub_dir), "%s/sub", root_dir);
         unlink(sub_file);
-        unlink(state_file);
-        char lock_file[320];
-        snprintf(lock_file, sizeof(lock_file), "%s/sub/lock", root_dir);
-        unlink(lock_file);
         rmdir(sub_dir);
         rmdir(root_dir);
     }

@@ -1720,43 +1720,17 @@ impl Inner {
             }
             // A Unix socket on this machine, read and written as `tcp.open`'s is.
             "unix.open" => {
-                // A caller adopting a particular runner must authenticate the
-                // peer on this connection, before it can write to the handle.
-                let expected_peer = match a.get("peerPid") {
-                    None => None,
-                    Some(value) => Some(
-                        value
-                            .as_u64()
-                            .filter(|pid| *pid > 1 && *pid <= i32::MAX as u64)
-                            .ok_or("peerPid must be a valid process ID")? as u32,
-                    ),
-                };
                 #[cfg(unix)]
                 {
-                    let stream = tokio::net::UnixStream::connect(str_of(a, "path")?).await.map_err(err)?;
-                    if let Some(expected) = expected_peer {
-                        let peer = stream.peer_cred().map_err(err)?.pid().ok_or("local peer PID is unavailable")?;
-                        if peer != expected as i32 {
-                            return Err("local peer PID does not match".into());
-                        }
-                    }
-                    let (read, write) = stream.into_split();
+                    let (read, write) = tokio::net::UnixStream::connect(str_of(a, "path")?).await.map_err(err)?.into_split();
                     let id = self.keep(Handle::tcp(read, write));
-                    Ok(Answer::json(match expected_peer {
-                        Some(pid) => json!({ "id": id, "verifiedPeerPid": pid }),
-                        None => json!({ "id": id }),
-                    }))
+                    Ok(Answer::json(json!({ "id": id })))
                 }
                 // Windows: a named pipe (`\\.\pipe\…`, a runner's: station/native/runner), its instances one connection
                 // each. All taken a moment (the runner makes its next as it takes one): waited for, up to a bound.
                 #[cfg(windows)]
                 {
-                    use std::os::windows::io::AsRawHandle;
                     use tokio::net::windows::named_pipe::ClientOptions;
-                    #[link(name = "kernel32")]
-                    unsafe extern "system" {
-                        fn GetNamedPipeServerProcessId(pipe: *mut std::ffi::c_void, pid: *mut u32) -> i32;
-                    }
                     const ERROR_PIPE_BUSY: i32 = 231;
                     let path = str_of(a, "path")?;
                     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
@@ -1770,21 +1744,9 @@ impl Inner {
                             Err(e) => return Err(err(e)),
                         }
                     };
-                    if let Some(expected) = expected_peer {
-                        let mut peer = 0u32;
-                        if unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut peer) } == 0 {
-                            return Err(format!("local peer PID is unavailable: {}", std::io::Error::last_os_error()));
-                        }
-                        if peer != expected {
-                            return Err("local peer PID does not match".into());
-                        }
-                    }
                     let (read, write) = tokio::io::split(pipe);
                     let id = self.keep(Handle::tcp(read, write));
-                    Ok(Answer::json(match expected_peer {
-                        Some(pid) => json!({ "id": id, "verifiedPeerPid": pid }),
-                        None => json!({ "id": id }),
-                    }))
+                    Ok(Answer::json(json!({ "id": id })))
                 }
                 #[cfg(not(any(unix, windows)))]
                 Err("no local sockets here".into())

@@ -13,7 +13,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
@@ -50,8 +50,6 @@ const STREAMS: [&str; 2] = ["out", "err"];
 /// How much of a stream acknowledged is let go of at once: its file keeps its length (offsets stay as they were), the
 /// disk under what was acknowledged is given back (sys::punch), so a long-running stream does not consume disk indefinitely.
 const PUNCH_EVERY: u64 = 32 * 1024 * 1024;
-/// One tracked write can be held until its station releases the receipt.
-const ONCE_WRITE_MAX: usize = 4 * 1024 * 1024;
 
 struct Args {
     dir: PathBuf,
@@ -105,32 +103,11 @@ struct Shared {
     paths: Paths,
     /// Read handles on `<id>.out` and `<id>.err`, which is where what is sent comes from.
     files: [File; 2],
-    stdin: Sender<Input>,
+    stdin: Sender<Option<Vec<u8>>>,
     linger: Duration,
     settle: Duration,
     /// Where it keeps a terminal: its side of the pseudo-terminal and the screen its output has made.
     pty: Option<Pty>,
-}
-
-enum Input {
-    Raw(Vec<u8>),
-    Once { seq: u64, data: Arc<Vec<u8>> },
-    Close,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum OnceResult {
-    Pending,
-    Written,
-    Failed,
-}
-
-struct OnceWrite {
-    seq: u64,
-    data: Arc<Vec<u8>>,
-    result: OnceResult,
-    released: bool,
-    verified_conn: u64,
 }
 
 /// A terminal's side of its pseudo-terminal, which it is resized by, and its screen (src/ghostty.rs) with how much of
@@ -226,8 +203,6 @@ struct State {
     epoch: u64,
     /// `done` came while the agent was running: clean up once it exits.
     done: bool,
-    /// The last tracked input stays here for retries while this runner lives.
-    once: Option<OnceWrite>,
 }
 
 struct Push {
@@ -238,8 +213,6 @@ struct Push {
     exit_sent: bool,
     /// Whether where it begins (what was acknowledged, and kept) was said first.
     said: bool,
-    once_wanted: u64,
-    once_sent: u64,
 }
 
 fn main() {
@@ -435,8 +408,7 @@ fn start(args: &Args) -> Result<(Arc<Shared>, Listener), String> {
             settle: args.settle,
             pty,
         });
-        let feeding = Arc::downgrade(&shared);
-        std::thread::spawn(move || feed(stdin, stdin_rx, feeding));
+        std::thread::spawn(move || feed(stdin, stdin_rx));
         for (i, (pipe, file)) in [(stdout, out), (stderr, err)].into_iter().enumerate() {
             let shared = shared.clone();
             std::thread::spawn(move || pump(&shared, i, pipe, file));
@@ -516,31 +488,18 @@ impl Shared {
 }
 
 /// Writes what the station sends to the agent's stdin, in order, off the connection's thread (an agent that is not
-/// reading must not hold up a `signal`). `Close` closes it.
-fn feed(mut stdin: Option<Box<dyn Write + Send>>, rx: Receiver<Input>, shared: Weak<Shared>) {
+/// reading must not hold up a `signal`). `None` closes it.
+fn feed(mut stdin: Option<Box<dyn Write + Send>>, rx: Receiver<Option<Vec<u8>>>) {
     for message in rx {
         match message {
-            Input::Raw(bytes) => {
+            Some(bytes) => {
                 if let Some(pipe) = stdin.as_mut()
                     && pipe.write_all(&bytes).is_err()
                 {
                     stdin = None; // it went away; its exit says so
                 }
             }
-            Input::Once { seq, data } => {
-                let written = stdin.as_mut().is_some_and(|pipe| pipe.write_all(data.as_slice()).is_ok());
-                if !written {
-                    stdin = None;
-                }
-                if let Some(shared) = shared.upgrade() {
-                    let mut st = shared.lock();
-                    if let Some(once) = st.once.as_mut().filter(|once| once.seq == seq && once.result == OnceResult::Pending) {
-                        once.result = if written { OnceResult::Written } else { OnceResult::Failed };
-                    }
-                    shared.changed.notify_all();
-                }
-            }
-            Input::Close => stdin = None,
+            None => stdin = None,
         }
     }
 }
@@ -704,8 +663,7 @@ fn handle(shared: &Shared, conn: u64, line: &[u8]) -> Result<Next, String> {
                 return Ok(Next::Leave);
             }
             st.epoch += 1;
-            // A reconnect gets a tracked result only after it resends the same bytes.
-            st.push = Some(Push { epoch: st.epoch, at: st.acked, keep: st.keep, exit_sent: false, said: false, once_wanted: 0, once_sent: 0 });
+            st.push = Some(Push { epoch: st.epoch, at: st.acked, keep: st.keep, exit_sent: false, said: false });
             // A station that attaches wants it again.
             st.done = false;
             shared.changed.notify_all();
@@ -744,86 +702,7 @@ fn handle(shared: &Shared, conn: u64, line: &[u8]) -> Result<Next, String> {
         "write" => {
             let data = message["data"].as_str().ok_or("write: no data")?;
             let bytes = B64.decode(data).map_err(|e| format!("write: data is not base64: {e}"))?;
-            let st = shared.lock();
-            if st.conn != conn {
-                return Ok(Next::Leave);
-            }
-            if st.once.as_ref().is_some_and(|once| !once.released) {
-                return Err("write: a tracked write is unresolved".into());
-            }
-            let _ = shared.stdin.send(Input::Raw(bytes));
-        }
-        "write_once_info" => {
-            if shared.lock().conn != conn {
-                return Ok(Next::Leave);
-            }
-            return Ok(Next::Reply(json!({"op": "writeOnceInfo", "version": 2})));
-        }
-        "write_once" => {
-            let seq = once_sequence(&message)?;
-            let data = message["data"].as_str().ok_or("write_once: no data")?;
-            if data.len() > ONCE_WRITE_MAX.div_ceil(3) * 4 {
-                return Err("write_once: data too large".into());
-            }
-            let bytes = B64.decode(data).map_err(|_| "write_once: invalid base64")?;
-            if bytes.is_empty() || bytes.len() > ONCE_WRITE_MAX {
-                return Err("write_once: invalid data length".into());
-            }
-            let mut st = shared.lock();
-            if st.conn != conn {
-                return Ok(Next::Leave);
-            }
-            if st.push.is_none() {
-                return Err("write_once: runner is not attached".into());
-            }
-            let next_wanted = st.push.as_ref().and_then(|push| push.once_wanted.checked_add(1)).ok_or("write_once: too many retries")?;
-            if let Some(last) = &st.once {
-                if seq == last.seq {
-                    if bytes.as_slice() != last.data.as_slice() {
-                        return Err("write_once: sequence has different data".into());
-                    }
-                    let released = last.released;
-                    if let Some(last) = st.once.as_mut() {
-                        last.verified_conn = conn;
-                    }
-                    if released {
-                        return Ok(Next::Reply(json!({"op": "writeReleased", "seq": seq.to_string()})));
-                    }
-                    if let Some(push) = st.push.as_mut() {
-                        push.once_wanted = next_wanted;
-                    }
-                    shared.changed.notify_all();
-                    return Ok(Next::Read);
-                }
-                if seq < last.seq || !last.released {
-                    return Err("write_once: previous sequence is unresolved or newer".into());
-                }
-            }
-            if st.exiting {
-                return Err("write_once: runner is exiting".into());
-            }
-            let bytes = Arc::new(bytes);
-            shared.stdin.send(Input::Once { seq, data: bytes.clone() }).map_err(|_| "write_once: input closed")?;
-            st.once = Some(OnceWrite { seq, data: bytes, result: OnceResult::Pending, released: false, verified_conn: conn });
-            if let Some(push) = st.push.as_mut() {
-                push.once_wanted = next_wanted;
-            }
-        }
-        "write_release" => {
-            let seq = once_sequence(&message)?;
-            let mut st = shared.lock();
-            if st.conn != conn {
-                return Ok(Next::Leave);
-            }
-            let once = st.once.as_mut().filter(|once| once.seq == seq).ok_or("write_release: unknown sequence")?;
-            if once.verified_conn != conn {
-                return Err("write_release: input is not verified on this connection".into());
-            }
-            if once.result != OnceResult::Written {
-                return Err("write_release: write is not complete".into());
-            }
-            once.released = true;
-            return Ok(Next::Reply(json!({"op": "writeReleased", "seq": seq.to_string()})));
+            let _ = shared.stdin.send(Some(bytes));
         }
         // A terminal's new size: its program is told (SIGWINCH) and its screen is made that size.
         "resize" => {
@@ -840,7 +719,7 @@ fn handle(shared: &Shared, conn: u64, line: &[u8]) -> Result<Next, String> {
             return Ok(Next::Reply(json!({"op": "screen", "at": at, "cols": cols, "rows": rows, "data": B64.encode(data)})));
         }
         "close_stdin" => {
-            let _ = shared.stdin.send(Input::Close);
+            let _ = shared.stdin.send(None);
         }
         "signal" => {
             let signal = match message["signal"].as_str() {
@@ -869,15 +748,6 @@ fn handle(shared: &Shared, conn: u64, line: &[u8]) -> Result<Next, String> {
     Ok(Next::Read)
 }
 
-fn once_sequence(message: &Value) -> Result<u64, String> {
-    let raw = message["seq"].as_str().ok_or("tracked write: no sequence")?;
-    let seq = raw.parse::<u64>().map_err(|_| "tracked write: invalid sequence")?;
-    if seq == 0 || seq > i64::MAX as u64 || seq.to_string() != raw {
-        return Err("tracked write: invalid sequence".into());
-    }
-    Ok(seq)
-}
-
 fn resize(pty: &Pty, cols: u16, rows: u16) -> Result<(), String> {
     // The screen first, under its lock: output the program writes for its new size is written to a screen of that size.
     let mut screen = pty.screen.lock().unwrap_or_else(|e| e.into_inner());
@@ -894,7 +764,6 @@ fn screen(pty: &Pty) -> Result<(Vec<u8>, u64, (u16, u16)), String> {
 fn push(shared: &Shared, conn: u64, writer: &Mutex<Conn>) {
     enum Work {
         Said(Value),
-        OnceResult { seq: u64, ok: bool, wanted: u64 },
         Out { i: usize, at: u64, n: usize, in_buf: bool },
         Exit(Value),
     }
@@ -911,13 +780,6 @@ fn push(shared: &Shared, conn: u64, writer: &Mutex<Conn>) {
                 if let Some(p) = &st.push {
                     if !p.said {
                         break (Work::Said(json!({"op": "attached", "out": p.at[0], "err": p.at[1], "keep": p.keep})), p.epoch);
-                    }
-                    if let Some(once) = &st.once
-                        && once.result != OnceResult::Pending
-                        && !once.released
-                        && p.once_sent != p.once_wanted
-                    {
-                        break (Work::OnceResult { seq: once.seq, ok: once.result == OnceResult::Written, wanted: p.once_wanted }, p.epoch);
                     }
                     let next = [first, 1 - first].into_iter().find(|&i| p.at[i] < st.len[i]);
                     if let Some(i) = next {
@@ -941,7 +803,6 @@ fn push(shared: &Shared, conn: u64, writer: &Mutex<Conn>) {
                 send(writer, &json!({"op": "out", "stream": STREAMS[*i], "at": at, "data": B64.encode(&buf[..*n])}))
             }
             Work::Said(said) | Work::Exit(said) => send(writer, said),
-            Work::OnceResult { seq, ok, .. } => send(writer, &json!({"op": "writeResult", "seq": seq.to_string(), "ok": ok})),
         };
         if sent.is_err() {
             return;
@@ -950,7 +811,6 @@ fn push(shared: &Shared, conn: u64, writer: &Mutex<Conn>) {
         if let Some(p) = st.push.as_mut().filter(|p| p.epoch == epoch) {
             match work {
                 Work::Said(_) => p.said = true,
-                Work::OnceResult { wanted, .. } => p.once_sent = wanted,
                 Work::Out { i, at, n, .. } => p.at[i] = at + n as u64,
                 Work::Exit(_) => p.exit_sent = true,
             }
