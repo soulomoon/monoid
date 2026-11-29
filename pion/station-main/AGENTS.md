@@ -5,7 +5,7 @@ Standalone sibling Pion workspace (`pion.toml`) for the full Pion station binary
 ## Boundaries
 
 - This fork's CodeBuddy driver requires the Node station engine (either reader). The full Pion station is disabled before readiness, including direct invocation, until Node-to-Pion handover can preserve active CodeBuddy sessions. The launcher falls back to Node unless strict engine selection is set.
-- CodeBuddy journal commits require exclusive session ownership and already durable parent directories. Directory sync and atomic checkpoint replacement return unsupported on Windows until durability is verified. The manager routes worker events and can drain its pool without blocking; session startup, shutdown, and the file adapter are not wired into the station.
+- CodeBuddy journal commits require exclusive session ownership and a trusted, already durable profile root; its history directories must not be renamed or removed while the worker owns the lock. The profile worker creates and syncs those directories before locking and anchors file operations at the profile root. Windows directory sync and atomic checkpoint replacement remain unsupported. The manager routes worker events and can drain its pool without blocking; session startup, shutdown, and the file adapter are not wired into the station.
 - A role waiting to hand over must freeze its producers before waiting and wake on progress. The timeout follows the existing failed-handover shutdown path, so persist held work before enabling a waiting CodeBuddy handover.
 - The CodeBuddy output gate stages parser state and visible events until the matching worker revision is durable; it is not yet wired into the station or its runner acknowledgements.
 - A CodeBuddy journal retains one pending delivery after the transcript is durable. The output gate and worker controller block later work until it is confirmed; the station receiver must first apply it idempotently, and is not wired yet.
@@ -88,6 +88,7 @@ The host authorizes each credential exchange against the current workspace and s
 - `python3 pion/station-main/scripts/test-codebuddy-journal.py /tmp/stillfail-station-pion-linux-x64`
 - `python3 pion/station-main/scripts/test-codebuddy-journal-worker.py /tmp/stillfail-station-pion-linux-x64`
 - `python3 pion/station-main/scripts/test-codebuddy-worker-process.py /tmp/stillfail-station-pion-linux-x64`
+- `python3 pion/station-main/scripts/test-codebuddy-profile-journal.py /tmp/stillfail-station-pion-linux-x64`
 - `/tmp/stillfail-station-pion-linux-x64 --smoke-live-runner-handover-file <empty-test-directory>`
 - `python3 pion/station-main/scripts/test-launcher-handover-control.py /tmp/stillfail-station-pion-linux-x64 <new-test-directory>` (Unix)
 - `python3 pion/station-main/scripts/test-codebuddy-receipts.py /tmp/stillfail-station-pion-linux-x64`

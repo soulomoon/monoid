@@ -43,6 +43,7 @@ def main() -> None:
         )
         assert "manager routing, ownership, and exit passed" in pool.stdout
         assert (root / "pool-a.jsonl").read_bytes() == b"pool"
+        assert (root / "codebuddy" / "sessions" / ".pool-profile.sf-lock").is_file()
         pool_journal = json.loads((root / ".pool-a.sf-journal").read_text())
         assert pool_journal["revision"] == "1" and pool_journal["delivery"] is None
         reopened = subprocess.run(

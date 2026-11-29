@@ -3362,6 +3362,14 @@ int32_t sts_file_rw_close(int64_t handle) {
     return 1;
 }
 
+int32_t sts_mkdirs_durable_under_nofollow(const char *root, const char *rel, int32_t mode) {
+    (void)root;
+    (void)rel;
+    (void)mode;
+    // Directory handle durability is not yet verified on Windows.
+    return -8;
+}
+
 int32_t sts_sync_parent_under_nofollow(const char *root, const char *rel) {
     (void)root;
     (void)rel;
@@ -7807,6 +7815,60 @@ static int sts_open_dir_nofollow_walk(const char *root, const char *rel, int cre
     }
     close(dirfd);
     return -1;
+}
+
+int32_t sts_mkdirs_durable_under_nofollow(const char *root, const char *rel, int32_t mode) {
+    if (root == NULL || root[0] != '/' || rel == NULL || rel[0] == '\0' ||
+        rel[0] == '/' || rel[0] == '\\' || mode < 0 || (mode & ~0777) != 0) return -5;
+    // Validate the whole path before creating any of it.
+    const char *check = rel;
+    while (*check != '\0') {
+        const char *seg = check;
+        while (*check != '\0' && *check != '/' && *check != '\\') check++;
+        size_t len = (size_t)(check - seg);
+        if (len == 0 || len >= 512 || (len == 1 && seg[0] == '.') ||
+            (len == 2 && seg[0] == '.' && seg[1] == '.')) return -5;
+        if (*check != '\0') {
+            check++;
+            if (*check == '\0') return -5;
+        }
+    }
+    int dirfd = open(root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dirfd < 0) return -5;
+    const char *p = rel;
+    int32_t result = 0;
+    while (*p != '\0') {
+        const char *seg = p;
+        while (*p != '\0' && *p != '/' && *p != '\\') p++;
+        size_t len = (size_t)(p - seg);
+        if (len == 0 || len >= 512 || (len == 1 && seg[0] == '.') ||
+            (len == 2 && seg[0] == '.' && seg[1] == '.')) { result = -5; break; }
+        char name[512];
+        memcpy(name, seg, len);
+        name[len] = '\0';
+        if (mkdirat(dirfd, name, (mode_t)mode) != 0 && errno != EEXIST) { result = -1; break; }
+        int nextfd = openat(dirfd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (nextfd < 0) { result = -5; break; }
+        struct stat named, opened;
+        if (fstat(nextfd, &opened) != 0 || fstatat(dirfd, name, &named, AT_SYMLINK_NOFOLLOW) != 0 ||
+            !S_ISDIR(named.st_mode) || opened.st_dev != named.st_dev || opened.st_ino != named.st_ino) {
+            close(nextfd);
+            result = -5;
+            break;
+        }
+        int rc;
+        do { rc = fsync(nextfd); } while (rc < 0 && errno == EINTR);
+        if (rc == 0) do { rc = fsync(dirfd); } while (rc < 0 && errno == EINTR);
+        if (rc != 0) { close(nextfd); result = -1; break; }
+        if (close(dirfd) != 0) { close(nextfd); return -1; }
+        dirfd = nextfd;
+        if (*p != '\0') {
+            p++;
+            if (*p == '\0') { result = -5; break; }
+        }
+    }
+    if (close(dirfd) != 0) return -1;
+    return result;
 }
 
 int32_t sts_sync_parent_under_nofollow(const char *root, const char *rel) {

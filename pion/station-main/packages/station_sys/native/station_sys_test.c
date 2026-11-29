@@ -694,6 +694,7 @@ static void test_win_utimes_now(void) {
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     assert(sts_replace_atomic_under_nofollow("C:\\tmp", "state", (const uint8_t *)"x", 1, 0600) == -8);
+    assert(sts_mkdirs_durable_under_nofollow("C:\\tmp", "codebuddy\\sessions", 0700) == -8);
     assert(sts_sync_parent_under_nofollow("C:\\tmp", "state") == -8);
     assert(sts_flock_try_under_nofollow("C:\\tmp", "lock") == -1);
     test_win_fs_watch();
@@ -2052,6 +2053,26 @@ int main(void) {
         char root_dir[256];
         snprintf(root_dir, sizeof(root_dir), "/tmp/sts-nofollow-%d", (int)getpid());
         assert(sts_mkdir_p(root_dir) == 1);
+        char private_dir[320], private_sessions[384], missing_dir[320], dir_link[320];
+        snprintf(private_dir, sizeof(private_dir), "%s/private", root_dir);
+        snprintf(private_sessions, sizeof(private_sessions), "%s/private/sessions", root_dir);
+        snprintf(missing_dir, sizeof(missing_dir), "%s/must-not-exist", root_dir);
+        snprintf(dir_link, sizeof(dir_link), "%s/directory-link", root_dir);
+        assert(sts_mkdirs_durable_under_nofollow(root_dir, "private/sessions", 0700) == 0);
+        assert(sts_mkdirs_durable_under_nofollow(root_dir, "private/sessions", 0700) == 0);
+        struct stat private_st;
+        assert(stat(private_dir, &private_st) == 0 && S_ISDIR(private_st.st_mode) && (private_st.st_mode & 077) == 0);
+        assert(stat(private_sessions, &private_st) == 0 && S_ISDIR(private_st.st_mode) && (private_st.st_mode & 077) == 0);
+        assert(sts_mkdirs_durable_under_nofollow(root_dir, "must-not-exist/../escape", 0700) == -5);
+        assert(stat(missing_dir, &private_st) != 0 && errno == ENOENT);
+        assert(sts_mkdirs_durable_under_nofollow(root_dir, "private//sessions", 0700) == -5);
+        assert(sts_mkdirs_durable_under_nofollow(root_dir, "/absolute", 0700) == -5);
+        assert(sts_mkdirs_durable_under_nofollow(root_dir, "private/", 0700) == -5);
+        assert(symlink("/tmp", dir_link) == 0);
+        assert(sts_mkdirs_durable_under_nofollow(root_dir, "directory-link/escape", 0700) == -5);
+        assert(sts_mkdirs_durable_under_nofollow(dir_link, "escape", 0700) == -5);
+        assert(unlink(dir_link) == 0);
+        assert(rmdir(private_sessions) == 0 && rmdir(private_dir) == 0);
         const uint8_t msg1[] = "hello ";
         const uint8_t msg2[] = "world!";
         assert(sts_write_under_nofollow(root_dir, "sub/a.txt", msg1, 6, 0, 0600, 0) == 1);
