@@ -407,6 +407,7 @@ def main() -> None:
                 {"type": "live", "event": {"kind": "start", "id": "call:one", "step": "tool", "tool": "read", "input": compact(call["params"]["update"]["rawInput"]) }},
             ], "line": compact(call), "input": None, "outcome": None, "time": "2"}
             output["delivery"] = {"kind": "output", "body": compact(body)}
+            assert worker(output)[-1]["op"] == "committed"
             for trigger in [
                 "CREATE TRIGGER test_live_update BEFORE UPDATE ON codebuddy_live_snapshots BEGIN SELECT RAISE(IGNORE); END",
                 "CREATE TRIGGER test_live_update AFTER UPDATE ON codebuddy_live_snapshots BEGIN UPDATE codebuddy_live_snapshots SET snapshot = '{}' WHERE session_key = NEW.session_key; END",
@@ -439,6 +440,7 @@ def main() -> None:
                 assert restarted.recv()["op"] == "error"
                 with sqlite3.connect(db_path) as db:
                     db.execute(f"UPDATE codebuddy_live_snapshots SET {field} = ?", (original,))
+            assert worker({"op": "confirm", "journal": output})[-1]["op"] == "confirmed"
             conflict = copy.deepcopy(output)
             conflict["runnerOffset"] = "2"
             second.send({"op": "live_output", "journal": conflict})
@@ -474,9 +476,79 @@ def main() -> None:
             ended_early["turn"]["busy"] = False
             restarted.send({"op": "live_output", "journal": ended_early})
             assert restarted.recv()["op"] == "error"
+            assert worker(blocked)[-1]["op"] == "committed"
             quiet = json.loads(request(restarted, {"op": "live_output", "journal": blocked})["line"])
             assert quiet["receipt"] == "applied" and quiet["messages"] == []
             assert json.loads(quiet["snapshot"]) == view
+            assert worker({"op": "confirm", "journal": blocked})[-1]["op"] == "confirmed"
+
+            rpc_journal = copy.deepcopy(blocked)
+            rpc_journal["revision"] = "4"
+            rpc_journal["runnerOffset"] = "3"
+            rpc = {"jsonrpc": "2.0", "id": 17, "method": "session/request_permission", "params": {"options": [
+                {"kind": "allow_always", "optionId": "forever"}, {"kind": "allow_once", "optionId": "once"},
+            ]}}
+            rpc_journal["delivery"] = {"kind": "output", "body": compact({"events": [], "line": compact(rpc), "input": None, "outcome": None, "time": "4"})}
+            assert worker(rpc_journal)[-1]["op"] == "committed"
+            second.send({"op": "live_output", "journal": rpc_journal})
+            assert second.recv()["op"] == "error"
+            foreign_rpc = copy.deepcopy(rpc_journal)
+            foreign_body = json.loads(foreign_rpc["delivery"]["body"])
+            foreign_line = json.loads(foreign_body["line"])
+            foreign_line["params"]["sessionId"] = "other-session"
+            foreign_body["line"] = compact(foreign_line)
+            foreign_rpc["delivery"]["body"] = compact(foreign_body)
+            second.send({"op": "rpc_init", "journal": foreign_rpc})
+            assert second.recv()["op"] == "error"
+            assert request(second, {"op": "rpc_init", "journal": rpc_journal}) == {"op": "none"}
+            probe = request(second, {"op": "rpc_connect", "generation": "1"})
+            conn.send(probe["line"])
+            capability = conn.until("writeOnceInfo")
+            write = request(second, {"op": "rpc_line", "generation": "1", "line": compact(capability)})
+            response = base64.b64decode(json.loads(write["line"])["data"], validate=True)
+            assert json.loads(response) == {"jsonrpc": "2.0", "id": 17, "result": {"outcome": {"outcome": "selected", "optionId": "once"}}}
+            second.send({"op": "rpc_apply", "generation": "1", "revision": "4"})
+            assert second.recv()["op"] == "error"
+            conn.send(write["line"])
+            written = conn.until("writeResult")
+            assert written == {"op": "writeResult", "seq": "4", "ok": True}
+            assert request(second, {"op": "rpc_line", "generation": "1", "line": compact(written)}) == {"op": "apply", "revision": "4"}
+            second.send({"op": "rpc_apply", "generation": "1", "revision": "5"})
+            assert second.recv()["op"] == "error"
+            with sqlite3.connect(db_path) as db:
+                db.execute("CREATE TRIGGER ignore_rpc_snapshot BEFORE UPDATE ON codebuddy_live_snapshots BEGIN SELECT RAISE(IGNORE); END")
+            second.send({"op": "rpc_apply", "generation": "1", "revision": "4"})
+            assert second.recv()["op"] == "error"
+            with sqlite3.connect(db_path) as db:
+                assert db.execute("SELECT revision FROM codebuddy_delivery_receipts").fetchone() == ("3",)
+                db.execute("DROP TRIGGER ignore_rpc_snapshot")
+            release = request(second, {"op": "rpc_apply", "generation": "1", "revision": "4"})
+            assert release["op"] == "send"
+            with sqlite3.connect(db_path) as db:
+                assert db.execute("SELECT revision FROM codebuddy_delivery_receipts").fetchone() == ("4",)
+            second.process.kill()
+            second.process.wait(timeout=20)
+            conn.close()
+            sockets.remove(conn)
+            third = controller()
+            assert request(third, {"op": "rpc_init", "journal": rpc_journal}) == {"op": "none"}
+            conn = RunnerConnection(info["socket"])
+            sockets.append(conn)
+            conn.send('{"op":"attach"}\n')
+            probe = request(third, {"op": "rpc_connect", "generation": "1"})
+            conn.send(probe["line"])
+            capability = conn.until("writeOnceInfo")
+            replay_write = request(third, {"op": "rpc_line", "generation": "1", "line": compact(capability)})
+            assert replay_write["line"] == write["line"]
+            conn.send(replay_write["line"])
+            written = conn.until("writeResult")
+            assert request(third, {"op": "rpc_line", "generation": "1", "line": compact(written)}) == {"op": "apply", "revision": "4"}
+            release = request(third, {"op": "rpc_apply", "generation": "1", "revision": "4"})
+            conn.send(release["line"])
+            released = conn.until("writeReleased")
+            assert request(third, {"op": "rpc_line", "generation": "1", "line": compact(released)}) == {"op": "confirm", "revision": "4"}
+            assert worker({"op": "confirm", "journal": rpc_journal})[-1]["op"] == "confirmed"
+            assert request(third, {"op": "rpc_confirmed", "generation": "1", "revision": "4"}) == {"op": "none"}
 
             barrier = b"barrier\n"
             conn.send(compact({"op": "write", "data": base64.b64encode(barrier).decode()}) + "\n")
@@ -485,7 +557,7 @@ def main() -> None:
                 value = conn.recv()
                 if value.get("op") not in ("attached", "out"):
                     raise RuntimeError(f"unexpected runner reply: {value}")
-            assert Path(info["out"]).read_bytes() == base64.b64encode(frame) + b"\n" + expected_barrier
+            assert Path(info["out"]).read_bytes() == base64.b64encode(frame) + b"\n" + base64.b64encode(response) + b"\n" + expected_barrier
         finally:
             for conn in sockets:
                 conn.close()
