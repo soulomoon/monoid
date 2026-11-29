@@ -1,6 +1,7 @@
 // Store the prompt's live phase with its input receipt. Replay restores the
 // same phase to the event hub before the runner receipt can be released.
 import "base_codec"
+import "crypto"
 import "js_json"
 import "sql_db"
 import "station_api"
@@ -38,7 +39,45 @@ fn codebuddy_prompt_event_time(journal : CodebuddyJournal) -> Result[Int64, sql_
 
 fn codebuddy_prompt_event_table(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
   if t.autocommit() { return Err(codebuddy_receipt_error("CodeBuddy prompt event requires a transaction")) }
-  t.exec("CREATE TABLE IF NOT EXISTS codebuddy_prompt_events (session_key TEXT PRIMARY KEY REFERENCES sessions(key) ON DELETE CASCADE, runner_instance TEXT NOT NULL, revision TEXT NOT NULL, digest TEXT NOT NULL, at_ms TEXT NOT NULL)")
+  match t.exec("CREATE TABLE IF NOT EXISTS codebuddy_prompt_events (session_key TEXT PRIMARY KEY REFERENCES sessions(key) ON DELETE CASCADE, runner_instance TEXT NOT NULL, revision TEXT NOT NULL, digest TEXT NOT NULL, at_ms TEXT NOT NULL)") { Ok(_) => (), Err(e) => return Err(e) }
+  t.exec("CREATE TABLE IF NOT EXISTS codebuddy_prompt_checkpoints (session_key TEXT PRIMARY KEY REFERENCES sessions(key) ON DELETE CASCADE, digest TEXT NOT NULL)")
+}
+
+fn codebuddy_prompt_checkpoint_digest(journal : CodebuddyJournal, at : Int64, format_number : (Double) -> String) -> String {
+  let confirmed = CodebuddyJournal::{ ..journal, pending: None, delivery: None }
+  let raw = codebuddy_journal_encode(confirmed, format_number)
+  crypto::sha256_hex(("codebuddy-prompt-checkpoint-v1\n" + raw + "\n" + at.to_string()).to_bytes())
+}
+
+fn codebuddy_prompt_checkpoint_matches(t : sql_db::Db, key : String, digest : String) -> Result[Bool, sql_db::SqlError] {
+  match t.first("SELECT digest FROM codebuddy_prompt_checkpoints WHERE session_key = ?1 LIMIT 1", [base_codec::json_str(key)]) {
+    Ok(Some(row)) => match row.get("digest") { Some(base_codec::Json::Str(value)) => Ok(value == digest), _ => Err(codebuddy_receipt_error("invalid CodeBuddy prompt checkpoint receipt")) }
+    Ok(None) => Ok(false)
+    Err(e) => Err(e)
+  }
+}
+
+fn codebuddy_prompt_checkpoint_can_advance(t : sql_db::Db, key : String) -> Result[Bool, sql_db::SqlError] {
+  let event = match t.first("SELECT 1 AS present FROM codebuddy_prompt_events WHERE session_key = ?1 LIMIT 1", [base_codec::json_str(key)]) { Ok(value) => value, Err(e) => return Err(e) }
+  let checkpoint = match t.first("SELECT digest FROM codebuddy_prompt_checkpoints WHERE session_key = ?1 LIMIT 1", [base_codec::json_str(key)]) { Ok(value) => value, Err(e) => return Err(e) }
+  match (event, checkpoint) {
+    (None, None) => Ok(true)
+    (Some(_), Some(row)) => match row.get("digest") {
+      Some(base_codec::Json::Str(value)) => Ok(codebuddy_prompt_event_digest_valid(value))
+      _ => Ok(false)
+    }
+    _ => Ok(false)
+  }
+}
+
+fn codebuddy_prompt_event_digest_valid(digest : String) -> Bool {
+  let bytes = digest.to_bytes()
+  if bytes.length() != 64 { return false }
+  for i in 0..<bytes.length() {
+    let c = bytes[i].to_int() & 255
+    if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) { return false }
+  }
+  true
 }
 
 fn codebuddy_prompt_event_matches(t : sql_db::Db, key : String, journal : CodebuddyJournal, digest : String, at : Int64) -> Result[Bool, sql_db::SqlError] {
@@ -53,23 +92,11 @@ fn codebuddy_prompt_event_matches(t : sql_db::Db, key : String, journal : Codebu
   }
 }
 
-fn codebuddy_prompt_event_can_advance(t : sql_db::Db, key : String, runner : String, revision : Int64) -> Result[Bool, sql_db::SqlError] {
-  match t.first("SELECT runner_instance, revision, digest, at_ms FROM codebuddy_prompt_events WHERE session_key = ?1 LIMIT 1", [base_codec::json_str(key)]) {
+fn codebuddy_prompt_event_can_advance(t : sql_db::Db, key : String) -> Result[Bool, sql_db::SqlError] {
+  // A turn-end receiver must retire the prior phase before another prompt.
+  match t.first("SELECT 1 AS present FROM codebuddy_prompt_events WHERE session_key = ?1 LIMIT 1", [base_codec::json_str(key)]) {
     Ok(None) => Ok(true)
-    Ok(Some(row)) => match (row.get("runner_instance"), row.get("revision"), row.get("digest"), row.get("at_ms")) {
-      (Some(base_codec::Json::Str(old_runner)), Some(base_codec::Json::Str(raw)), Some(base_codec::Json::Str(digest)), Some(base_codec::Json::Str(time))) => {
-        let old = match base_codec::parse_int64_str(raw) { Some(value) if value > 0L && value.to_string() == raw => value, _ => return Err(codebuddy_receipt_error("invalid CodeBuddy prompt event receipt")) }
-        let at = match base_codec::parse_int64_str(time) { Some(value) if value >= 0L && value.to_string() == time => value, _ => return Err(codebuddy_receipt_error("invalid CodeBuddy prompt event receipt")) }
-        if digest.length() != 64 || at > 9007199254740991L { return Err(codebuddy_receipt_error("invalid CodeBuddy prompt event receipt")) }
-        let bytes = digest.to_bytes()
-        for i in 0..<bytes.length() {
-          let c = bytes[i].to_int() & 255
-          if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) { return Err(codebuddy_receipt_error("invalid CodeBuddy prompt event receipt")) }
-        }
-        Ok(old_runner == runner && old < revision)
-      }
-      _ => Err(codebuddy_receipt_error("invalid CodeBuddy prompt event receipt"))
-    }
+    Ok(Some(_)) => Ok(false)
     Err(e) => Err(e)
   }
 }
@@ -81,6 +108,7 @@ fn codebuddy_apply_owned_prompt_event_in_tx(
 ) -> Result[CodebuddyReceiptResult, sql_db::SqlError] {
   let at = match codebuddy_prompt_event_time(journal) { Ok(value) => value, Err(e) => return Err(e) }
   let digest = match codebuddy_receipt_digest(journal, transcript, session_id, runner, format_number) { Ok(value) => value, Err(e) => return Err(e) }
+  let checkpoint_digest = codebuddy_prompt_checkpoint_digest(journal, at, format_number)
   match codebuddy_prompt_event_table(t) { Ok(_) => (), Err(e) => return Err(e) }
   let result = match codebuddy_apply_owned_input_delivery_in_tx(t, key, profile, transcript, session_id, runner, journal, wall_ms, format_number) {
     Ok(value) => value
@@ -88,19 +116,42 @@ fn codebuddy_apply_owned_prompt_event_in_tx(
   }
   if result is CodebuddyReceiptResult::AlreadyApplied {
     match codebuddy_prompt_event_matches(t, key, journal, digest, at) {
-      Ok(true) => return Ok(result)
+      Ok(true) => match codebuddy_prompt_checkpoint_matches(t, key, checkpoint_digest) {
+        Ok(true) => return Ok(result)
+        Ok(false) => return Err(codebuddy_receipt_error("CodeBuddy prompt checkpoint receipt is missing or changed"))
+        Err(e) => return Err(e)
+      }
       Ok(false) => return Err(codebuddy_receipt_error("CodeBuddy prompt event receipt is missing or changed"))
       Err(e) => return Err(e)
     }
   }
-  match codebuddy_prompt_event_can_advance(t, key, runner, journal.revision) {
+  match codebuddy_prompt_event_can_advance(t, key) {
     Ok(true) => ()
     Ok(false) => return Err(codebuddy_receipt_error("CodeBuddy prompt event is out of order"))
     Err(e) => return Err(e)
   }
-  match t.run("INSERT INTO codebuddy_prompt_events (session_key, runner_instance, revision, digest, at_ms) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(session_key) DO UPDATE SET runner_instance = excluded.runner_instance, revision = excluded.revision, digest = excluded.digest, at_ms = excluded.at_ms WHERE codebuddy_prompt_events.runner_instance = excluded.runner_instance",
+  match codebuddy_prompt_checkpoint_can_advance(t, key) {
+    Ok(true) => ()
+    Ok(false) => return Err(codebuddy_receipt_error("CodeBuddy prompt checkpoint receipt is inconsistent"))
+    Err(e) => return Err(e)
+  }
+  match t.run("INSERT INTO codebuddy_prompt_events (session_key, runner_instance, revision, digest, at_ms) VALUES (?1, ?2, ?3, ?4, ?5)",
     [base_codec::json_str(key), base_codec::json_str(runner), base_codec::json_str(journal.revision.to_string()), base_codec::json_str(digest), base_codec::json_str(at.to_string())]) {
-    Ok(count) => if count == 1 { Ok(result) } else { Err(codebuddy_receipt_error("CodeBuddy prompt event runner changed")) }
+    Ok(count) => if count != 1 { return Err(codebuddy_receipt_error("CodeBuddy prompt event runner changed")) }
+    Err(e) => return Err(e)
+  }
+  match t.run("INSERT INTO codebuddy_prompt_checkpoints (session_key, digest) VALUES (?1, ?2)", [base_codec::json_str(key), base_codec::json_str(checkpoint_digest)]) {
+    Ok(count) => if count != 1 { return Err(codebuddy_receipt_error("CodeBuddy prompt checkpoint was not saved")) }
+    Err(e) => return Err(e)
+  }
+  match codebuddy_prompt_event_matches(t, key, journal, digest, at) {
+    Ok(true) => ()
+    Ok(false) => return Err(codebuddy_receipt_error("CodeBuddy prompt event changed during commit"))
+    Err(e) => return Err(e)
+  }
+  match codebuddy_prompt_checkpoint_matches(t, key, checkpoint_digest) {
+    Ok(true) => Ok(result)
+    Ok(false) => Err(codebuddy_receipt_error("CodeBuddy prompt checkpoint changed during commit"))
     Err(e) => Err(e)
   }
 }
@@ -119,7 +170,9 @@ fn codebuddy_publish_prompt_event(
   let journal = control.journal()
   let at = match codebuddy_prompt_event_time(journal) { Ok(value) => value, Err(e) => return Err(e.message) }
   let digest = match codebuddy_receipt_digest(journal, transcript, session_id, runner, format_number) { Ok(value) => value, Err(e) => return Err(e.message) }
-  let verified = db.tx(fn(t : sql_db::Db) -> Result[Bool, sql_db::SqlError] {
+  let checkpoint_digest = codebuddy_prompt_checkpoint_digest(journal, at, format_number)
+  let verified = db.deferred_tx_err(fn(e : sql_db::SqlError) -> sql_db::SqlError { e }, fn() -> Result[Bool, sql_db::SqlError] {
+    let t = db
     match codebuddy_input_owner_in_tx(t, key, profile, session_id) { Ok(_) => (), Err(e) => return Err(e) }
     let receipt = match t.first("SELECT runner_instance, revision, digest, previous_runner FROM codebuddy_delivery_receipts WHERE session_key = ?1 LIMIT 1", [base_codec::json_str(key)]) {
       Ok(Some(value)) => value
@@ -131,10 +184,62 @@ fn codebuddy_publish_prompt_event(
       if found_runner != runner || found_revision != revision.to_string() || found_digest != digest { return Ok(false) }
       _ => return Ok(false)
     }
-    codebuddy_prompt_event_matches(t, key, journal, digest, at)
+    match codebuddy_prompt_event_matches(t, key, journal, digest, at) {
+      Ok(true) => codebuddy_prompt_checkpoint_matches(t, key, checkpoint_digest)
+      Ok(false) => Ok(false)
+      Err(e) => Err(e)
+    }
   })
   match verified { Ok(true) => (), Ok(false) => return Err("CodeBuddy prompt event is not committed"), Err(e) => return Err(e.message) }
   match phases.apply(events, key, runner, revision, "requesting", at) { Ok(_) => (), Err(e) => return Err(e) }
   match flight.mark_events_applied(generation, revision) { Ok(_) => (), Err(e) => return Err(e) }
   flight.receipt_applied(generation, revision)
+}
+
+/// The worker has confirmed this checkpoint and verified its transcript.
+/// Restore only the last committed prompt, before accepting more output.
+fn codebuddy_restore_confirmed_prompt_event(
+  db : sql_db::Db, phases : station_api::LivePhases, events : station_api::EventsHub,
+  key : String, profile : String, transcript : String, session_id : String, runner : String,
+  journal : CodebuddyJournal, format_number : (Double) -> String,
+) -> Result[Unit, String] {
+  if journal.pending is Some(_) || journal.delivery is Some(_) || journal.previous_runner is Some(_) || journal.runner_instance != runner {
+    return Err("CodeBuddy prompt checkpoint is not confirmed")
+  }
+  let raw = codebuddy_journal_encode(journal, format_number)
+  if raw.to_bytes().length() > CODEBUDDY_COMMIT_BYTES { return Err("CodeBuddy checkpoint exceeds limit") }
+  match codebuddy_journal_decode(raw, transcript, session_id) { Ok(_) => (), Err(e) => return Err(e) }
+  match journal.checkpoint.turn.get("busy") { Some(js_json::JValue::Bool(true)) => (), _ => return Err("CodeBuddy prompt is not running") }
+  let live = match journal.checkpoint.state.get("live") { Some(value) => value, None => return Err("CodeBuddy live checkpoint is missing") }
+  if codebuddy_journal_string(live.get("phase")) != Some("requesting") { return Err("CodeBuddy live phase has advanced") }
+  let read = db.deferred_tx_err(fn(e : sql_db::SqlError) -> sql_db::SqlError { e }, fn() -> Result[Int64, sql_db::SqlError] {
+    match codebuddy_input_owner_in_tx(db, key, profile, session_id) { Ok(_) => (), Err(e) => return Err(e) }
+    let row = match db.first("SELECT e.runner_instance AS event_runner, e.revision AS event_revision, e.digest AS event_digest, e.at_ms AS event_time, r.runner_instance AS receipt_runner, r.revision AS receipt_revision, r.digest AS receipt_digest, r.previous_runner AS receipt_previous FROM codebuddy_prompt_events e JOIN codebuddy_delivery_receipts r ON r.session_key = e.session_key WHERE e.session_key = ?1 LIMIT 1", [base_codec::json_str(key)]) {
+      Ok(Some(value)) => value
+      Ok(None) => return Err(codebuddy_receipt_error("CodeBuddy prompt event receipt is missing"))
+      Err(e) => return Err(e)
+    }
+    match (row.get("event_runner"), row.get("event_revision"), row.get("event_digest"), row.get("event_time"), row.get("receipt_runner"), row.get("receipt_revision"), row.get("receipt_digest"), row.get("receipt_previous")) {
+      (Some(base_codec::Json::Str(event_runner)), Some(base_codec::Json::Str(event_revision)), Some(base_codec::Json::Str(event_digest)), Some(base_codec::Json::Str(time)), Some(base_codec::Json::Str(receipt_runner)), Some(base_codec::Json::Str(receipt_revision)), Some(base_codec::Json::Str(receipt_digest)), Some(base_codec::Json::Null)) => {
+        if event_runner != runner || receipt_runner != runner || event_revision != journal.revision.to_string() || receipt_revision != event_revision ||
+        receipt_digest != event_digest || !codebuddy_prompt_event_digest_valid(event_digest) {
+          return Err(codebuddy_receipt_error("CodeBuddy prompt event receipt changed"))
+        }
+        match base_codec::parse_int64_str(time) {
+          Some(value) if value >= 0L && value <= 9007199254740991L && value.to_string() == time => {
+            let checkpoint_digest = codebuddy_prompt_checkpoint_digest(journal, value, format_number)
+            match codebuddy_prompt_checkpoint_matches(db, key, checkpoint_digest) {
+              Ok(true) => Ok(value)
+              Ok(false) => Err(codebuddy_receipt_error("CodeBuddy prompt checkpoint receipt changed"))
+              Err(e) => Err(e)
+            }
+          }
+          _ => Err(codebuddy_receipt_error("invalid CodeBuddy prompt event time"))
+        }
+      }
+      _ => Err(codebuddy_receipt_error("invalid CodeBuddy prompt event receipt"))
+    }
+  })
+  let at = match read { Ok(value) => value, Err(e) => return Err(e.message) }
+  match phases.apply(events, key, runner, journal.revision, "requesting", at) { Ok(_) => Ok(()), Err(e) => Err(e) }
 }

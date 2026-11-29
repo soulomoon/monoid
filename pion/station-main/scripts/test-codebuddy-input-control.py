@@ -2,6 +2,7 @@
 """Test input recovery with a real runner, journal worker, and SQLite receipt."""
 
 import base64
+import copy
 import json
 import os
 from pathlib import Path
@@ -106,6 +107,7 @@ def main() -> None:
                 CREATE TABLE deliveries (thread INTEGER, n INTEGER, session TEXT, delivered_at INTEGER, PRIMARY KEY (thread, n, session));
                 CREATE TABLE letter_deliveries (thread INTEGER, n INTEGER, session TEXT, delivered_at INTEGER, PRIMARY KEY (thread, n, session));
                 CREATE TABLE codebuddy_prompt_events (session_key TEXT PRIMARY KEY REFERENCES sessions(key) ON DELETE CASCADE, runner_instance TEXT NOT NULL, revision TEXT NOT NULL, digest TEXT NOT NULL, at_ms TEXT NOT NULL);
+                CREATE TABLE codebuddy_prompt_checkpoints (session_key TEXT PRIMARY KEY REFERENCES sessions(key) ON DELETE CASCADE, digest TEXT NOT NULL);
                 INSERT INTO deliveries VALUES (701, 101, 'chat:smoke', NULL);
                 INSERT INTO letter_deliveries VALUES (702, 102, 'chat:smoke', NULL);
             """)
@@ -252,6 +254,25 @@ def main() -> None:
                 assert db.execute("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'codebuddy_delivery_receipts'").fetchone() == (0,)
                 assert db.execute("SELECT COUNT(*) FROM codebuddy_prompt_events").fetchone() == (0,)
                 db.execute("DROP TRIGGER reject_phase")
+                db.execute("CREATE TRIGGER ignore_checkpoint BEFORE INSERT ON codebuddy_prompt_checkpoints BEGIN SELECT RAISE(IGNORE); END")
+            first.send({"op": "apply", "generation": "1", "revision": "1"})
+            assert first.recv()["op"] == "error"
+            with sqlite3.connect(db_path) as db:
+                assert db.execute("SELECT delivered_at FROM deliveries").fetchall() == [(None,)]
+                assert db.execute("SELECT delivered_at FROM letter_deliveries").fetchall() == [(None,)]
+                assert db.execute("SELECT COUNT(*) FROM codebuddy_prompt_events").fetchone() == (0,)
+                assert db.execute("SELECT COUNT(*) FROM codebuddy_prompt_checkpoints").fetchone() == (0,)
+                assert db.execute("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'codebuddy_delivery_receipts'").fetchone() == (0,)
+                db.execute("DROP TRIGGER ignore_checkpoint")
+                db.execute("INSERT INTO codebuddy_prompt_checkpoints VALUES ('chat:smoke', ?)", ("0" * 64,))
+            first.send({"op": "apply", "generation": "1", "revision": "1"})
+            assert first.recv()["op"] == "error"
+            with sqlite3.connect(db_path) as db:
+                assert db.execute("SELECT delivered_at FROM deliveries").fetchall() == [(None,)]
+                assert db.execute("SELECT COUNT(*) FROM codebuddy_prompt_events").fetchone() == (0,)
+                assert db.execute("SELECT digest FROM codebuddy_prompt_checkpoints").fetchall() == [("0" * 64,)]
+                assert db.execute("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'codebuddy_delivery_receipts'").fetchone() == (0,)
+                db.execute("DELETE FROM codebuddy_prompt_checkpoints WHERE session_key = 'chat:smoke'")
             assert request(first, {"op": "apply", "generation": "1", "revision": "1"}) == {"op": "apply", "revision": "1"}
             assert json.loads(request(first, {"op": "snapshot"})["line"]) == []
             first.send({"op": "events_applied", "generation": "2", "revision": "1"})
@@ -318,7 +339,22 @@ def main() -> None:
                 assert db.execute("SELECT carried_id, runner_instance, revision FROM codebuddy_carried_receipts").fetchall() == [("chat:smoke:carry-1", instance, "1")]
             assert worker({"op": "confirm", "journal": saved})[-1]["op"] == "confirmed"
             assert request(second, {"op": "confirmed", "generation": "1", "revision": "1"}) == {"op": "none"}
-            assert worker()[0]["journal"]["delivery"] is None
+            confirmed = worker()[0]["journal"]
+            assert confirmed["delivery"] is None
+            restored = json.loads(request(second, {"op": "restore_confirmed", "journal": confirmed})["line"])
+            assert restored["snapshot"] == [{"type": "steps", "steps": [], "phase": {"phase": "requesting", "elapsedMs": 99}}]
+            assert len(restored["events"]) == 1 and json.loads(restored["events"][0].split("data: ", 1)[1]) == {"type": "step", "event": {"kind": "phase", "phase": "requesting"}, "key": "chat:smoke"}
+            changed = copy.deepcopy(confirmed)
+            changed["runnerOffset"] = str(int(changed["runnerOffset"]) + 1)
+            second.send({"op": "restore_confirmed", "journal": changed})
+            assert second.recv()["op"] == "error"
+            with sqlite3.connect(db_path) as db:
+                db.execute("UPDATE codebuddy_prompt_events SET at_ms = '2'")
+            second.send({"op": "restore_confirmed", "journal": confirmed})
+            assert second.recv()["op"] == "error"
+            with sqlite3.connect(db_path) as db:
+                db.execute("UPDATE codebuddy_prompt_events SET at_ms = '1'")
+                assert db.execute("SELECT COUNT(*) FROM codebuddy_prompt_checkpoints").fetchone() == (1,)
             assert transcript.read_bytes() == history
 
             barrier = b"barrier\n"
