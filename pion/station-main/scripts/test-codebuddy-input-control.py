@@ -105,6 +105,7 @@ def main() -> None:
                 INSERT INTO runtime_sessions VALUES ('chat:smoke', 'smoke-session', 'codebuddy', 'smoke-profile');
                 CREATE TABLE deliveries (thread INTEGER, n INTEGER, session TEXT, delivered_at INTEGER, PRIMARY KEY (thread, n, session));
                 CREATE TABLE letter_deliveries (thread INTEGER, n INTEGER, session TEXT, delivered_at INTEGER, PRIMARY KEY (thread, n, session));
+                CREATE TABLE prompt_event_receipts (runner_instance TEXT, revision TEXT, PRIMARY KEY (runner_instance, revision));
                 INSERT INTO deliveries VALUES (701, 101, 'chat:smoke', NULL);
                 INSERT INTO letter_deliveries VALUES (702, 102, 'chat:smoke', NULL);
             """)
@@ -125,7 +126,7 @@ def main() -> None:
             frame = (compact({"jsonrpc": "2.0", "id": "prompt:1", "method": "session/prompt", "params": {
                 "sessionId": session, "prompt": [{"type": "text", "text": "instructions\n" + text}],
             }}) + "\n").encode()
-            body = compact({"events": [], "line": None, "input": {
+            body = compact({"events": [{"type": "live", "event": "requesting"}], "line": None, "input": {
                 "id": "prompt:1", "text": text, "takeover": False, "frame": base64.b64encode(frame).decode(),
                 "handed": [{"thread": "701", "n": "101", "apart": False}, {"thread": "702", "n": "102", "apart": True}],
                 "carried": ["chat:smoke:carry-1"],
@@ -214,6 +215,8 @@ def main() -> None:
             result = conn.until("writeResult")
             assert result == {"op": "writeResult", "seq": "1", "ok": True}
             assert request(first, {"op": "line", "generation": "1", "line": compact(result)}) == {"op": "apply", "revision": "1"}
+            first.send({"op": "events_applied", "generation": "1", "revision": "1"})
+            assert first.recv()["op"] == "error"
             with sqlite3.connect(db_path) as db:
                 db.execute("UPDATE runtime_sessions SET profile = 'other-profile' WHERE session_key = 'chat:smoke'")
             first.send({"op": "apply", "generation": "1", "revision": "1"})
@@ -232,7 +235,12 @@ def main() -> None:
                 assert db.execute("SELECT COUNT(*) FROM codebuddy_carried_receipts").fetchone() == (0,)
                 assert db.execute("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'codebuddy_delivery_receipts'").fetchone() == (0,)
                 db.execute("DROP TRIGGER reject_letter")
-            release = request(first, {"op": "apply", "generation": "1", "revision": "1"})
+            assert request(first, {"op": "apply", "generation": "1", "revision": "1"}) == {"op": "apply", "revision": "1"}
+            first.send({"op": "events_applied", "generation": "2", "revision": "1"})
+            assert first.recv()["op"] == "error"
+            with sqlite3.connect(db_path) as db:
+                db.execute("INSERT OR IGNORE INTO prompt_event_receipts VALUES (?, ?)", (instance, "1"))
+            release = request(first, {"op": "events_applied", "generation": "1", "revision": "1"})
             assert release["op"] == "send"
             conn.send(release["line"])
             assert conn.until("writeReleased") == {"op": "writeReleased", "seq": "1"}
@@ -256,7 +264,11 @@ def main() -> None:
             result = conn.until("writeReleased")
             assert result == {"op": "writeReleased", "seq": "1"}
             assert request(second, {"op": "line", "generation": "1", "line": compact(result)}) == {"op": "apply", "revision": "1"}
-            assert request(second, {"op": "apply", "generation": "1", "revision": "1"}) == {"op": "confirm", "revision": "1"}
+            assert request(second, {"op": "apply", "generation": "1", "revision": "1"}) == {"op": "apply", "revision": "1"}
+            with sqlite3.connect(db_path) as db:
+                db.execute("INSERT OR IGNORE INTO prompt_event_receipts VALUES (?, ?)", (instance, "1"))
+                assert db.execute("SELECT COUNT(*) FROM prompt_event_receipts").fetchone() == (1,)
+            assert request(second, {"op": "events_applied", "generation": "1", "revision": "1"}) == {"op": "confirm", "revision": "1"}
             with sqlite3.connect(db_path) as db:
                 assert db.execute("SELECT delivered_at FROM deliveries").fetchall() == [(12345,)]
                 assert db.execute("SELECT delivered_at FROM letter_deliveries").fetchall() == [(12345,)]

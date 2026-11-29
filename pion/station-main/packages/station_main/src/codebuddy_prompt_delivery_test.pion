@@ -1,0 +1,133 @@
+import "base64"
+import "js_json"
+import "station_ops"
+
+fn codebuddy_prompt_test_ready() -> (CodebuddyOutputGate, CodebuddyCommitLane, CodebuddyStartupReplay, CodebuddyOutputStream) {
+  let (gate, lane) = codebuddy_replay_test_gate()
+  let stream = match CodebuddyOutputStream::new(0L) { Ok(value) => value, Err(e) => panic(e) }
+  let init = "{\"jsonrpc\":\"2.0\",\"id\":\"init\",\"result\":{}}\n"
+  let open = "{\"jsonrpc\":\"2.0\",\"id\":\"open\",\"result\":{\"sessionId\":\"s\"}}\n"
+  let _ = stream.feed(0L, (init + open).to_bytes())
+  let replay = match CodebuddyStartupReplay::new("s", gate) { Ok(value) => value, Err(e) => panic(e) }
+  for _step in 0..<2 {
+    match replay.pump(stream, gate, 2L, codebuddy_t_num, fn(raw) { lane.enqueue(raw) }) { Ok(_) => (), Err(e) => panic(e) }
+    let work = match lane.take() { Some(value) => value, None => panic("missing opening write") }
+    let _ = lane.complete(27L, work.revision, Ok(work.runner_offset))
+    match replay.on_event(gate, CodebuddyWorkerProcessEvent::Durable(work.revision, work.runner_offset), fn(_revision) { Ok(()) }) { Ok(None) => (), _ => panic("opening durability failed") }
+    let _ = lane.confirmed(work.revision, work.runner_offset)
+    match replay.on_event(gate, CodebuddyWorkerProcessEvent::Confirmed(work.revision, work.runner_offset), fn(_revision) { Ok(()) }) { Ok(Some(_)) => (), _ => panic("opening confirmation failed") }
+  }
+  (gate, lane, replay, stream)
+}
+
+test "CodeBuddy prompt waits for the output receiver and owned input preflight" {
+  let (gate, lane, replay, stream) = codebuddy_prompt_test_ready()
+  let frame = codebuddy_gate_frame("prompt:1", "instructions\nhello")
+  let meta = WriteCommitMeta::empty()
+  let never = fn(_meta : WriteCommitMeta) -> Result[Bool, String] { panic("preflight must not run") }
+  let enqueue = fn(raw : String) -> Result[Unit, String] { lane.enqueue(raw) }
+  codebuddy_t_expect(CodebuddyPromptDelivery::start(gate, replay, stream, false, "prompt:1", "hello", frame, meta, 3L, codebuddy_t_num, never, enqueue).is_err(), "an unwired receiver cannot send input")
+  let other = match CodebuddyOutputGate::new(gate.transcript, "s", "codebuddy-runner:124:456", gate.checkpoint(), gate.revision, gate.runner_offset, gate.transcript_size) {
+    Ok(value) => value
+    Err(e) => panic(e)
+  }
+  codebuddy_t_expect(CodebuddyPromptDelivery::start(other, replay, stream, true, "prompt:1", "hello", frame, meta, 3L, codebuddy_t_num, never, enqueue).is_err(), "opening proof cannot cross runner instances")
+  codebuddy_t_expect(CodebuddyPromptDelivery::start(gate, replay, stream, true, "prompt:1", "hello", frame, meta, 3L, codebuddy_t_num, fn(_) { Ok(false) }, enqueue).is_err(), "unowned input remains pending")
+  codebuddy_t_expect(gate.is_idle() && lane.is_idle(), "rejected input writes no journal")
+  let (_, received) = stream.position()
+  let _ = stream.feed(received, "unprocessed".to_bytes())
+  codebuddy_t_expect(CodebuddyPromptDelivery::start(gate, replay, stream, true, "prompt:1", "hello", frame, meta, 3L, codebuddy_t_num, never, enqueue).is_err(), "buffered output blocks input")
+}
+
+test "CodeBuddy prompt retries the same frame after a lost release reply" {
+  let (gate, lane, replay, stream) = codebuddy_prompt_test_ready()
+  let frame = codebuddy_gate_frame("prompt:1", "instructions\nhello")
+  let flight = match CodebuddyPromptDelivery::start(gate, replay, stream, true, "prompt:1", "hello", frame, WriteCommitMeta::empty(), 3L, codebuddy_t_num, fn(_) { Ok(true) }, fn(raw) { lane.enqueue(raw) }) {
+    Ok(value) => value
+    Err(e) => panic(e)
+  }
+  let work = match lane.take() { Some(value) => value, None => panic("missing prompt journal") }
+  let _ = lane.complete(27L, work.revision, Ok(work.runner_offset))
+  let _ = codebuddy_input_sent(flight.durable(work.revision, work.runner_offset, 1L, "codebuddy-runner:123:456", codebuddy_t_num))
+  let first = codebuddy_input_sent(flight.on_runner_line(1L, "{\"op\":\"writeOnceInfo\",\"version\":2}"))
+  codebuddy_input_apply(flight.on_runner_line(1L, "{\"op\":\"writeResult\",\"seq\":\"" + work.revision.to_string() + "\",\"ok\":true}"), work.revision)
+  match flight.note_receipt_committed(1L, work.revision) { Ok(_) => (), Err(e) => panic(e) }
+  match flight.mark_events_applied(1L, work.revision) { Ok(_) => (), Err(e) => panic(e) }
+  let _ = codebuddy_input_sent(flight.receipt_applied(1L, work.revision))
+  flight.disconnected(1L)
+  codebuddy_t_expect(flight.connected(2L, "other:123:456").is_err(), "another runner cannot inherit the input")
+  let _ = codebuddy_input_sent(flight.connected(2L, "codebuddy-runner:123:456"))
+  let retried = codebuddy_input_sent(flight.on_runner_line(2L, "{\"op\":\"writeOnceInfo\",\"version\":2}"))
+  codebuddy_t_expect(retried == first, "reconnect resends exactly the persisted frame")
+  codebuddy_input_apply(flight.on_runner_line(2L, "{\"op\":\"writeReleased\",\"seq\":\"" + work.revision.to_string() + "\"}"), work.revision)
+  codebuddy_t_expect(flight.receipt_applied(2L, work.revision).is_err(), "reconnect rechecks the receipt transaction")
+  match flight.note_receipt_committed(2L, work.revision) { Ok(_) => (), Err(e) => panic(e) }
+  codebuddy_input_confirm(flight.receipt_applied(2L, work.revision), work.revision)
+  let _ = lane.confirmed(work.revision, work.runner_offset)
+  codebuddy_t_expect(flight.confirmed(work.revision, work.runner_offset).is_ok(), "the already-applied receipt can be confirmed")
+}
+
+test "CodeBuddy prompt recovery keeps the pending delivery bound to its runner" {
+  let journal = codebuddy_input_test_journal()
+  let flight = match CodebuddyPromptDelivery::recover(journal, "/sessions/s.jsonl", "s", "codebuddy-runner:123:456", codebuddy_t_num) {
+    Ok(value) => value
+    Err(e) => panic(e)
+  }
+  codebuddy_t_expect(!flight.gate.is_idle() && flight.phase is CodebuddyPromptPhase::Delivering, "recovery retains the unconfirmed gate")
+  let events = match flight.pending_events() { Ok(value) => value, Err(e) => panic(e) }
+  codebuddy_t_expect(events != "[]" && !flight.events_applied, "recovered visible events must be applied again before release")
+  codebuddy_t_expect(flight.connected(1L, "codebuddy-runner:124:456").is_err(), "a replacement runner cannot claim the pending input")
+  codebuddy_t_expect(CodebuddyPromptDelivery::recover(journal, "/sessions/s.jsonl", "s", "codebuddy-runner:124:456", codebuddy_t_num).is_err(), "recovery refuses a foreign runner")
+  codebuddy_t_expect(CodebuddyPromptDelivery::recover(CodebuddyJournal::{ ..journal, delivery: None }, "/sessions/s.jsonl", "s", "codebuddy-runner:123:456", codebuddy_t_num).is_err(), "a cleared delivery cannot be resent")
+}
+
+test "CodeBuddy prompt waits for write, receipt, release, and worker confirmation" {
+  let (gate, lane, replay, stream) = codebuddy_prompt_test_ready()
+  let frame = codebuddy_gate_frame("prompt:1", "instructions\nhello")
+  let flight = match CodebuddyPromptDelivery::start(gate, replay, stream, true, "prompt:1", "hello", frame, WriteCommitMeta::empty(), 3L, codebuddy_t_num, fn(_) { Ok(true) }, fn(raw) { lane.enqueue(raw) }) {
+    Ok(value) => value
+    Err(e) => panic(e)
+  }
+  codebuddy_t_expect(flight.on_runner_line(1L, "{}").is_err(), "input cannot be sent before its journal is durable")
+  let work = match lane.take() { Some(value) => value, None => panic("missing prompt journal") }
+  let _ = lane.complete(27L, work.revision, Ok(work.runner_offset))
+  let probe = codebuddy_input_sent(flight.durable(work.revision, work.runner_offset, 1L, "codebuddy-runner:123:456", codebuddy_t_num))
+  codebuddy_t_expect(probe == "{\"op\":\"write_once_info\"}\n", "the exact runner capability is checked")
+  let write = codebuddy_input_sent(flight.on_runner_line(1L, "{\"op\":\"writeOnceInfo\",\"version\":2}"))
+  let parsed = match js_json::parse(write) { Ok(value) => value, Err(e) => panic(e) }
+  let encoded = match codebuddy_journal_string(parsed.get("data")) { Some(value) => value, None => panic("missing exact prompt") }
+  let bytes = match base64::decode(encoded) { Ok(value) => value, Err(e) => panic(e) }
+  codebuddy_t_expect(station_ops::ops_bytes_to_str(bytes) == frame && codebuddy_journal_string(parsed.get("seq")) == Some(work.revision.to_string()), "the stored frame and journal revision are sent")
+  codebuddy_input_apply(flight.on_runner_line(1L, "{\"op\":\"writeResult\",\"seq\":\"" + work.revision.to_string() + "\",\"ok\":true}"), work.revision)
+  codebuddy_t_expect(flight.confirmed(work.revision, work.runner_offset).is_err(), "worker confirmation cannot precede the database receipt")
+  let events = match flight.pending_events() { Ok(value) => value, Err(e) => panic(e) }
+  codebuddy_t_expect(events != "[]" && flight.receipt_applied(1L, work.revision).is_err(), "visible prompt events must be applied before release")
+  codebuddy_t_expect(flight.mark_events_applied(1L, work.revision).is_err(), "events cannot be released before the receipt transaction")
+  codebuddy_t_expect(flight.note_receipt_committed(2L, work.revision).is_err(), "a stale connection cannot record the receipt")
+  match flight.note_receipt_committed(1L, work.revision) { Ok(_) => (), Err(e) => panic(e) }
+  codebuddy_t_expect(flight.receipt_applied(1L, work.revision).is_err(), "the receipt alone does not release visible events")
+  codebuddy_t_expect(flight.mark_events_applied(2L, work.revision).is_err(), "a stale connection cannot confirm prompt events")
+  codebuddy_t_expect(flight.mark_events_applied(1L, work.revision + 1L).is_err(), "a foreign event revision cannot release the prompt")
+  match flight.mark_events_applied(1L, work.revision) { Ok(_) => (), Err(e) => panic(e) }
+  let release = codebuddy_input_sent(flight.receipt_applied(1L, work.revision))
+  codebuddy_t_expect(release.contains("write_release"), "the runner is released only after the receipt")
+  codebuddy_input_confirm(flight.on_runner_line(1L, "{\"op\":\"writeReleased\",\"seq\":\"" + work.revision.to_string() + "\"}"), work.revision)
+  codebuddy_t_expect(flight.confirmed(work.revision, work.runner_offset + 1L).is_err(), "a foreign worker offset is refused")
+  flight.runner_gone()
+  let _ = lane.confirmed(work.revision, work.runner_offset)
+  codebuddy_t_expect(flight.confirmed(work.revision, work.runner_offset).is_ok() && flight.phase is CodebuddyPromptPhase::Finished && gate.is_idle(), "a released input can confirm even after runner exit")
+}
+
+test "CodeBuddy prompt is not sent when the runner exits before durability" {
+  let (gate, lane, replay, stream) = codebuddy_prompt_test_ready()
+  let frame = codebuddy_gate_frame("prompt:1", "instructions\nhello")
+  let flight = match CodebuddyPromptDelivery::start(gate, replay, stream, true, "prompt:1", "hello", frame, WriteCommitMeta::empty(), 3L, codebuddy_t_num, fn(_) { Ok(true) }, fn(raw) { lane.enqueue(raw) }) {
+    Ok(value) => value
+    Err(e) => panic(e)
+  }
+  let work = match lane.take() { Some(value) => value, None => panic("missing prompt journal") }
+  flight.runner_gone()
+  let _ = lane.complete(27L, work.revision, Ok(work.runner_offset))
+  codebuddy_t_expect(flight.durable(work.revision, work.runner_offset, 1L, "codebuddy-runner:123:456", codebuddy_t_num).is_err(), "a dead runner cannot receive the prompt")
+  codebuddy_t_expect(!gate.is_idle() && !lane.is_idle(), "the pending journal remains available for recovery")
+}
