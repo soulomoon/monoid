@@ -37,6 +37,13 @@ def main() -> None:
         checkpoint = json.loads((root / ".smoke-session.sf-journal").read_text())
         assert checkpoint["pending"] is None
         assert checkpoint["revision"] == "3" and checkpoint["runnerOffset"] == "25"
+        pool = subprocess.run(
+            [str(binary), "--smoke-codebuddy-worker-pool", str(root)],
+            text=True, capture_output=True, timeout=30, check=True,
+        )
+        assert "manager routing, ownership, and exit passed" in pool.stdout
+        assert (root / "pool-a.jsonl").read_bytes() == b"pool"
+        assert json.loads((root / ".pool-a.sf-journal").read_text())["revision"] == "1"
         reopened = subprocess.run(
             [str(binary), "--internal-codebuddy-journal", str(root), "smoke-session"],
             input="",
