@@ -105,7 +105,7 @@ def main() -> None:
                 INSERT INTO runtime_sessions VALUES ('chat:smoke', 'smoke-session', 'codebuddy', 'smoke-profile');
                 CREATE TABLE deliveries (thread INTEGER, n INTEGER, session TEXT, delivered_at INTEGER, PRIMARY KEY (thread, n, session));
                 CREATE TABLE letter_deliveries (thread INTEGER, n INTEGER, session TEXT, delivered_at INTEGER, PRIMARY KEY (thread, n, session));
-                CREATE TABLE prompt_event_receipts (runner_instance TEXT, revision TEXT, PRIMARY KEY (runner_instance, revision));
+                CREATE TABLE codebuddy_prompt_events (session_key TEXT PRIMARY KEY REFERENCES sessions(key) ON DELETE CASCADE, runner_instance TEXT NOT NULL, revision TEXT NOT NULL, digest TEXT NOT NULL, at_ms TEXT NOT NULL);
                 INSERT INTO deliveries VALUES (701, 101, 'chat:smoke', NULL);
                 INSERT INTO letter_deliveries VALUES (702, 102, 'chat:smoke', NULL);
             """)
@@ -126,7 +126,7 @@ def main() -> None:
             frame = (compact({"jsonrpc": "2.0", "id": "prompt:1", "method": "session/prompt", "params": {
                 "sessionId": session, "prompt": [{"type": "text", "text": "instructions\n" + text}],
             }}) + "\n").encode()
-            body = compact({"events": [{"type": "live", "event": "requesting"}], "line": None, "input": {
+            body = compact({"events": [{"type": "live", "event": {"kind": "phase", "phase": "requesting"}}], "line": None, "input": {
                 "id": "prompt:1", "text": text, "takeover": False, "frame": base64.b64encode(frame).decode(),
                 "handed": [{"thread": "701", "n": "101", "apart": False}, {"thread": "702", "n": "102", "apart": True}],
                 "carried": ["chat:smoke:carry-1"],
@@ -136,6 +136,7 @@ def main() -> None:
             template.update(transcript=str(transcript), runnerInstance=instance, previousRunner=None, runnerOffset="0", transcriptSize=str(len(history)),
                             revision="1", pending={"at": "0", "bytes": base64.b64encode(history).decode()}, delivery={"kind": "prompt", "body": body},
                             turn={"busy": True, "aborting": False, "owner": "prompt:1", "steering": []})
+            template["state"]["live"]["phase"] = "requesting"
 
             def worker(payload: object | None = None) -> list[dict]:
                 result = subprocess.run(
@@ -166,6 +167,11 @@ def main() -> None:
                 if result["op"] == "error":
                     raise RuntimeError(result["message"])
                 return result
+
+            def live_frames(control: Lines, op: str) -> list[dict]:
+                frames = json.loads(request(control, {"op": op})["line"])
+                assert all(frame.startswith("event: live\ndata: ") for frame in frames)
+                return [json.loads(frame.split("data: ", 1)[1]) for frame in frames]
 
             def connect(control: Lines) -> RunnerConnection:
                 conn = RunnerConnection(info["socket"])
@@ -234,20 +240,55 @@ def main() -> None:
                 assert db.execute("SELECT delivered_at FROM letter_deliveries").fetchall() == [(None,)]
                 assert db.execute("SELECT COUNT(*) FROM codebuddy_carried_receipts").fetchone() == (0,)
                 assert db.execute("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'codebuddy_delivery_receipts'").fetchone() == (0,)
+                assert db.execute("SELECT COUNT(*) FROM codebuddy_prompt_events").fetchone() == (0,)
                 db.execute("DROP TRIGGER reject_letter")
-            assert request(first, {"op": "apply", "generation": "1", "revision": "1"}) == {"op": "apply", "revision": "1"}
-            first.send({"op": "events_applied", "generation": "2", "revision": "1"})
+                db.execute("CREATE TRIGGER reject_phase BEFORE INSERT ON codebuddy_prompt_events BEGIN SELECT RAISE(ABORT, 'injected failure'); END")
+            first.send({"op": "apply", "generation": "1", "revision": "1"})
             assert first.recv()["op"] == "error"
             with sqlite3.connect(db_path) as db:
-                db.execute("INSERT OR IGNORE INTO prompt_event_receipts VALUES (?, ?)", (instance, "1"))
+                assert db.execute("SELECT delivered_at FROM deliveries").fetchall() == [(None,)]
+                assert db.execute("SELECT delivered_at FROM letter_deliveries").fetchall() == [(None,)]
+                assert db.execute("SELECT COUNT(*) FROM codebuddy_carried_receipts").fetchone() == (0,)
+                assert db.execute("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'codebuddy_delivery_receipts'").fetchone() == (0,)
+                assert db.execute("SELECT COUNT(*) FROM codebuddy_prompt_events").fetchone() == (0,)
+                db.execute("DROP TRIGGER reject_phase")
+            assert request(first, {"op": "apply", "generation": "1", "revision": "1"}) == {"op": "apply", "revision": "1"}
+            assert json.loads(request(first, {"op": "snapshot"})["line"]) == []
+            first.send({"op": "events_applied", "generation": "2", "revision": "1"})
+            assert first.recv()["op"] == "error"
+            assert json.loads(request(first, {"op": "snapshot"})["line"]) == []
+            with sqlite3.connect(db_path) as db:
+                digest = db.execute("SELECT digest FROM codebuddy_prompt_events").fetchone()[0]
+                db.execute("UPDATE codebuddy_prompt_events SET digest = ?", ("0" * 64,))
+            first.send({"op": "events_applied", "generation": "1", "revision": "1"})
+            assert first.recv()["op"] == "error"
+            assert json.loads(request(first, {"op": "snapshot"})["line"]) == []
+            with sqlite3.connect(db_path) as db:
+                db.execute("UPDATE codebuddy_prompt_events SET digest = ?", (digest,))
+            controllers[-1].kill()
+            controllers[-1].wait(timeout=20)
+            conn.close()
+            sockets.remove(conn)
+            first = controller()
+            assert json.loads(request(first, {"op": "snapshot"})["line"]) == []
+            assert live_frames(first, "subscribe") == []
+            conn = connect(first)
+            result = conn.until("writeResult")
+            assert request(first, {"op": "line", "generation": "1", "line": compact(result)}) == {"op": "apply", "revision": "1"}
+            assert request(first, {"op": "apply", "generation": "1", "revision": "1"}) == {"op": "apply", "revision": "1"}
             release = request(first, {"op": "events_applied", "generation": "1", "revision": "1"})
             assert release["op"] == "send"
+            assert json.loads(request(first, {"op": "snapshot"})["line"]) == [{"type": "steps", "steps": [], "phase": {"phase": "requesting", "elapsedMs": 99}}]
+            assert live_frames(first, "poll") == [{"type": "step", "event": {"kind": "phase", "phase": "requesting"}, "key": "chat:smoke"}]
+            assert live_frames(first, "subscribe") == [{"type": "steps", "steps": [], "phase": {"phase": "requesting", "elapsedMs": 99}, "key": "chat:smoke"}]
             conn.send(release["line"])
             assert conn.until("writeReleased") == {"op": "writeReleased", "seq": "1"}
             with sqlite3.connect(db_path) as db:
                 assert db.execute("SELECT delivered_at FROM deliveries").fetchall() == [(12345,)]
                 assert db.execute("SELECT delivered_at FROM letter_deliveries").fetchall() == [(12345,)]
                 assert db.execute("SELECT carried_id, runner_instance, revision FROM codebuddy_carried_receipts").fetchall() == [("chat:smoke:carry-1", instance, "1")]
+                phase_rows = db.execute("SELECT session_key, runner_instance, revision, digest, at_ms FROM codebuddy_prompt_events").fetchall()
+                assert len(phase_rows) == 1 and phase_rows[0][:3] == ("chat:smoke", instance, "1") and len(phase_rows[0][3]) == 64 and phase_rows[0][4] == "1"
             first.send({"op": "preflight"})
             assert first.recv()["op"] == "error"
             assert request(first, {"op": "carried_status"}) == {"op": "confirm", "revision": "1"}
@@ -260,16 +301,18 @@ def main() -> None:
             assert worker()[0]["journal"]["delivery"] is not None
 
             second = controller()
+            assert live_frames(second, "subscribe") == []
             conn = connect(second)
             result = conn.until("writeReleased")
             assert result == {"op": "writeReleased", "seq": "1"}
             assert request(second, {"op": "line", "generation": "1", "line": compact(result)}) == {"op": "apply", "revision": "1"}
             assert request(second, {"op": "apply", "generation": "1", "revision": "1"}) == {"op": "apply", "revision": "1"}
-            with sqlite3.connect(db_path) as db:
-                db.execute("INSERT OR IGNORE INTO prompt_event_receipts VALUES (?, ?)", (instance, "1"))
-                assert db.execute("SELECT COUNT(*) FROM prompt_event_receipts").fetchone() == (1,)
+            assert json.loads(request(second, {"op": "snapshot"})["line"]) == []
             assert request(second, {"op": "events_applied", "generation": "1", "revision": "1"}) == {"op": "confirm", "revision": "1"}
+            assert json.loads(request(second, {"op": "snapshot"})["line"]) == [{"type": "steps", "steps": [], "phase": {"phase": "requesting", "elapsedMs": 99}}]
+            assert live_frames(second, "poll") == [{"type": "step", "event": {"kind": "phase", "phase": "requesting"}, "key": "chat:smoke"}]
             with sqlite3.connect(db_path) as db:
+                assert db.execute("SELECT COUNT(*) FROM codebuddy_prompt_events").fetchone() == (1,)
                 assert db.execute("SELECT delivered_at FROM deliveries").fetchall() == [(12345,)]
                 assert db.execute("SELECT delivered_at FROM letter_deliveries").fetchall() == [(12345,)]
                 assert db.execute("SELECT carried_id, runner_instance, revision FROM codebuddy_carried_receipts").fetchall() == [("chat:smoke:carry-1", instance, "1")]
