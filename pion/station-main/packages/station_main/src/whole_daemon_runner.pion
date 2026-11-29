@@ -1961,6 +1961,7 @@ pub struct LiveRunnerManager {
   pending_db_acks : Array[PendingDbAck]
   carried_prompt_ids : Map[String, Bool]
   restored_prompt_ids : Map[String, Bool]
+  codebuddy_held_sessions : Map[String, Bool]
   mut codebuddy_carry_retry_at : Option[Int64]
   mut codebuddy_carry_retry_delay_ms : Int64
   handover_carried_actors : Array[String]
@@ -1987,6 +1988,7 @@ pub fn LiveRunnerManager::new() -> LiveRunnerManager {
     pending_db_acks: [],
     carried_prompt_ids: Map::new(),
     restored_prompt_ids: Map::new(),
+    codebuddy_held_sessions: Map::new(),
     codebuddy_carry_retry_at: None,
     codebuddy_carry_retry_delay_ms: 1000L,
     handover_carried_actors: [],
@@ -3234,6 +3236,8 @@ fn live_runner_on_write_done(
     sess.prompt_write_pending = false
     if sess.close_after_write && sock_id >= 0L {
       live_runner_close_sock(ctx, sess.conn_id, sock_id)
+    } else if sock_id >= 0L && mgr.codebuddy_held_sessions.get(sess.session_key) is Some(true) {
+      mgr.restore_carried_pending_prompts(ctx, core, live_config_raw(core, ctx.cfg_raw), host_shim::now_ms(), wall_ms)
     }
     return
   }
@@ -4285,6 +4289,10 @@ fn live_runner_flush_ready(
   sock_id : Int64,
   now_ms : Int64,
 ) -> Bool {
+  match core.agents.hub.actors.get(sess.session_key) {
+    Some(actor) => if actor.carry_recovery_hold { return true }
+    None => ()
+  }
   let has_pending_compact = mgr.pending_compact_write.get(sess.session_key).is_some()
   if sess.pending_prompt is Some(_) || sess.pending_steers.length() > 0 || has_pending_compact {
     // R7 P1-3: Re-verify live policy & `(profile_id, runtime_str, cwd)` BEFORE writing any queued prompt/steer/compact!
@@ -5532,7 +5540,7 @@ pub fn LiveRunnerManager::pump(
       Some(a) => a
       None => continue
     }
-    if actor.archived || actor.compacting || actor.pending_compaction is Some(_) {
+    if actor.archived || actor.compacting || actor.pending_compaction is Some(_) || actor.carry_recovery_hold {
       continue
     }
     // R6/R7/R17 Invariant 2: NEVER spawn or pump a new instance while an old instance of `key` is still draining,
@@ -8266,7 +8274,7 @@ pub fn LiveRunnerManager::tick(
         }
         // Track idle non-Codex warm runners for TTL / cap eviction (respecting `agy_tracker.holding` & `compacting`).
         let actor_compacting = match core.agents.hub.actors.get(skey) {
-          Some(a) => a.compacting || a.pending_compaction is Some(_)
+          Some(a) => a.compacting || a.pending_compaction is Some(_) || a.carry_recovery_hold
           None => false
         }
         if !sess.is_codex && !actor_compacting && sess.current_turn_id is None && sess.pending_end_turn is None && !sess.agy_tracker.holding {
@@ -8286,7 +8294,7 @@ pub fn LiveRunnerManager::tick(
     fn(sk, h, w) { live_runner_mark_handed_in_store(core, sk, h, w) },
     fn() { let _ = self.sync_handover_state_with_ctx(ctx) },
   )
-  if self.codebuddy_carry_retry_due(now_ms) || (settled_acks > 0 && self.pending_prompts.length() > 0) {
+  if self.codebuddy_carry_retry_due(now_ms) || (settled_acks > 0 && (self.pending_prompts.length() > 0 || self.codebuddy_held_sessions.length() > 0)) {
     self.restore_carried_pending_prompts(ctx, core, live_config_raw(core, ctx.cfg_raw), now_ms, wall_ms)
   }
   // P1-2: Fail-open compaction deadline sweep across all actors.
@@ -8891,6 +8899,46 @@ pub fn LiveRunnerManager::restore_carried_pending_prompts_into_hub(
   }
   let already_delivered_ids : Array[String] = []
   let blocked_sessions : Map[String, Bool] = Map::new()
+  let touched_sessions : Map[String, Bool] = Map::new()
+  let sessions_with_carries : Map[String, Bool] = Map::new()
+  let pending_by_session : Map[String, Array[station_sessions::QueuedWork]] = Map::new()
+  let held = self.codebuddy_held_sessions.keys()
+  for i in 0..<held.length() { touched_sessions.set(held[i], true) }
+  for i in 0..<self.pending_prompts.length() {
+    let cp = self.pending_prompts[i]
+    if cp.runtime == "codebuddy" {
+      touched_sessions.set(cp.session_key, true)
+      sessions_with_carries.set(cp.session_key, true)
+      let actor = hub.ensure_actor(cp.session_key, cp.runtime)
+      actor.carry_recovery_hold = true
+    }
+  }
+  let touched = touched_sessions.keys()
+  for i in 0..<touched.length() {
+    if sessions_with_carries.get(touched[i]) is Some(true) {
+      match self.sessions.get(touched[i]) {
+        Some(sess) => if sess.pending_prompt is Some(_) || sess.pending_steers.length() > 0 || sess.prompt_write_pending || sess.write_inflight || sess.write_queue.length() > 0 {
+          // These bytes predate the hold; their position relative to the carry is unknown.
+          blocked_sessions.set(touched[i], true)
+        }
+        None => ()
+      }
+    }
+    match hub.actors.get(touched[i]) {
+      Some(actor) => {
+        actor.carry_recovery_hold = true
+        // An unaccounted started input may already be newer than the carry.
+        for j in 0..<actor.started_entries.length() {
+          let entry = actor.started_entries[j]
+          match entry.meta.carried_id {
+            Some(id) => if !(self.restored_prompt_ids.get(id) is Some(true)) { blocked_sessions.set(touched[i], true) }
+            None => blocked_sessions.set(touched[i], true)
+          }
+        }
+      }
+      None => ()
+    }
+  }
   let mut retry_store = false
   let mut restored = 0
   for i in 0..<self.pending_prompts.length() {
@@ -8945,23 +8993,59 @@ pub fn LiveRunnerManager::restore_carried_pending_prompts_into_hub(
       already_delivered_ids.push(cp.id)
       continue
     }
-    self.restored_prompt_ids.set(cp.id, true)
-    let actor = hub.ensure_actor(cp.session_key, cp.runtime)
     let meta = station_sessions::WorkDeliveryMeta::{ handed: cp.handed, carried_id: Some(cp.id) }
-    if cp.kind == "resume" {
-      actor.push_queue_with_meta(station_sessions::ActorWork::Resume(cp.text), meta)
+    let work = if cp.kind == "resume" {
+      station_sessions::ActorWork::Resume(cp.text)
     } else if cp.is_internal {
-      actor.push_queue_with_meta(station_sessions::ActorWork::InternalPrompt(cp.text), meta)
+      station_sessions::ActorWork::InternalPrompt(cp.text)
     } else {
-      actor.push_queue_with_meta(station_sessions::ActorWork::Prompt(cp.text), meta)
+      station_sessions::ActorWork::Prompt(cp.text)
     }
-    if actor.phase is station_sessions::ActorPhase::Idle && !actor.compacting {
-      actor.pump_next_prompt()
+    if touched_sessions.get(cp.session_key) is Some(true) {
+      let queued = match pending_by_session.get(cp.session_key) {
+        Some(items) => items
+        None => {
+          let items : Array[station_sessions::QueuedWork] = []
+          pending_by_session.set(cp.session_key, items)
+          items
+        }
+      }
+      queued.push(station_sessions::QueuedWork::{ work: work, meta: meta })
+    } else {
+      self.restored_prompt_ids.set(cp.id, true)
+      let actor = hub.ensure_actor(cp.session_key, cp.runtime)
+      actor.push_queue_with_meta(work, meta)
+      if actor.phase is station_sessions::ActorPhase::Idle && !actor.compacting { actor.pump_next_prompt() }
+      restored = restored + 1
     }
-    restored = restored + 1
   }
   if already_delivered_ids.length() > 0 {
     let _ = self.confirm_carried_prompt_ids(already_delivered_ids)
+  }
+  for i in 0..<touched.length() {
+    let key = touched[i]
+    if blocked_sessions.get(key) is Some(true) {
+      self.codebuddy_held_sessions.set(key, true)
+      continue
+    }
+    match hub.actors.get(key) {
+      Some(actor) => {
+        match pending_by_session.get(key) {
+          Some(items) => {
+            for j in 0..<items.length() {
+              match items[j].meta.carried_id { Some(id) => self.restored_prompt_ids.set(id, true); None => () }
+            }
+            actor.prepend_queue(items)
+            restored = restored + items.length()
+          }
+          None => ()
+        }
+        actor.carry_recovery_hold = false
+        if actor.phase is station_sessions::ActorPhase::Idle && !actor.compacting { actor.pump_next_prompt() }
+      }
+      None => ()
+    }
+    self.codebuddy_held_sessions.remove(key)
   }
   if retry_store {
     // timer: retry a failed local receipt read with bounded exponential backoff.
@@ -8989,12 +9073,13 @@ pub fn LiveRunnerManager::restore_carried_pending_prompts(
   now_ms : Int64,
   wall_ms : Int64,
 ) -> Unit {
-  if self.pending_prompts.length() == 0 {
+  if self.pending_prompts.length() == 0 && self.codebuddy_held_sessions.length() == 0 {
     self.codebuddy_carry_retry_at = None
     self.codebuddy_carry_retry_delay_ms = 1000L
     return
   }
   let before_len = self.pending_prompts.length()
+  let held_before = self.codebuddy_held_sessions.keys()
   let restored = self.restore_carried_pending_prompts_into_hub(
     core.agents.hub,
     is_already_delivered_fn=fn(sk, h) { live_runner_all_handed_delivered_in_store(core, sk, h) },
@@ -9021,7 +9106,19 @@ pub fn LiveRunnerManager::restore_carried_pending_prompts(
   if self.pending_prompts.length() < before_len {
     let _ = self.sync_handover_state_with_ctx(ctx)
   }
-  if restored > 0 {
+  for i in 0..<held_before.length() {
+    let key = held_before[i]
+    if !(self.codebuddy_held_sessions.get(key) is Some(true)) {
+      match self.sessions.get(key) {
+        Some(sess) => match sess.phase {
+          LiveRunnerPhase::Ready(_, sock_id) => { let _ = live_runner_flush_ready(self, ctx, core, cfg_raw, sess, sock_id, now_ms) }
+          _ => ()
+        }
+        None => ()
+      }
+    }
+  }
+  if restored > 0 || held_before.length() > 0 {
     self.pump(ctx, core, cfg_raw, now_ms, wall_ms)
   }
 }
