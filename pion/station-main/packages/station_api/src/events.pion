@@ -972,7 +972,7 @@ pub struct SseClient {
   pub overview_patch : Bool
   /// Buffered live events per session key while initial `heldNow` snapshot is in flight.
   pub held_waits_keys : Array[String]
-  pub held_waits_msgs : Array[Array[base_codec::Json]]
+  pub held_waits_msgs : Array[Array[String]]
   pub outbox : Array[String]
   pub mut closed : Bool
 }
@@ -1750,7 +1750,7 @@ pub fn EventsHub::open_stream(
   let cid = self.next_id
   self.next_id = self.next_id + 1
   let waits_keys : Array[String] = []
-  let waits_msgs : Array[Array[base_codec::Json]] = []
+  let waits_msgs : Array[Array[String]] = []
   if opts.running && opts.held_keys.length() > 0 {
     let mut hi = 0
     while hi < opts.held_keys.length() {
@@ -1923,9 +1923,7 @@ pub fn EventsHub::emit(
   Some(logged)
 }
 
-/// Deliver a live session event: buffers into `heldWaits` while the client's initial snapshot is pending,
-/// or writes immediately once flushed.
-pub fn EventsHub::held_told(self : EventsHub, key : String, message : base_codec::Json) -> Unit {
+fn live_frame(key : String, message : base_codec::Json) -> String {
   let payload = match message {
     base_codec::Json::Obj(fields) => {
       let next : Array[(String, base_codec::Json)] = []
@@ -1939,7 +1937,54 @@ pub fn EventsHub::held_told(self : EventsHub, key : String, message : base_codec
     }
     _ => base_codec::json_obj([("key", base_codec::json_str(key)), ("value", message)])
   }
-  let frame = "event: live\ndata: " + base_codec::json_stringify(payload) + "\n\n"
+  "event: live\ndata: " + base_codec::json_stringify(payload) + "\n\n"
+}
+
+fn live_valid_utf8(text : String) -> Bool {
+  let b = text.to_bytes()
+  let mut i = 0
+  while i < b.length() {
+    let first = b[i].to_int() & 255
+    if first < 128 { i = i + 1; continue }
+    let count = if first >= 0xC2 && first <= 0xDF { 2 }
+    else if first >= 0xE0 && first <= 0xEF { 3 }
+    else if first >= 0xF0 && first <= 0xF4 { 4 }
+    else { return false }
+    if i + count > b.length() { return false }
+    let second = b[i + 1].to_int() & 255
+    if second < 0x80 || second > 0xBF || (first == 0xE0 && second < 0xA0) ||
+    (first == 0xED && second > 0x9F) || (first == 0xF0 && second < 0x90) ||
+    (first == 0xF4 && second > 0x8F) { return false }
+    for j in 2..<count {
+      let next = b[i + j].to_int() & 255
+      if next < 0x80 || next > 0xBF { return false }
+    }
+    i = i + count
+  }
+  true
+}
+
+/// Accept one JSON object on one line. Keep its escaped UTF-16 values intact
+/// and add the station's session key after rejecting a caller-supplied key.
+fn live_json_line_frame(key : String, message : String) -> Result[String, String] {
+  if !live_valid_utf8(key) || !live_valid_utf8(message) || message.contains("\n") || message.contains("\r") {
+    return Err("invalid live event encoding")
+  }
+  let raw = message.trim()
+  let fields = match base_codec::json_parse(raw) {
+    base_codec::JsonParseResult::Ok(base_codec::Json::Obj(value)) => value
+    _ => return Err("live event must be a JSON object")
+  }
+  for i in 0..<fields.length() {
+    if fields[i].0 == "key" { return Err("live event cannot supply a session key") }
+  }
+  if !raw.starts_with("{") || !raw.ends_with("}") { return Err("invalid live event") }
+  let comma = if fields.length() == 0 { "" } else { "," }
+  let payload = raw.slice(0, raw.length() - 1) + comma + "\"key\":" + base_codec::json_stringify(base_codec::json_str(key)) + "}"
+  Ok("event: live\ndata: " + payload + "\n\n")
+}
+
+fn EventsHub::held_frame(self : EventsHub, key : String, frame : String) -> Unit {
   let mut ci = 0
   while ci < self.clients.length() {
     let c = self.clients[ci]
@@ -1968,7 +2013,7 @@ pub fn EventsHub::held_told(self : EventsHub, key : String, message : base_codec
     let mut wi = 0
     while wi < c.held_waits_keys.length() {
       if c.held_waits_keys[wi] == key {
-        c.held_waits_msgs[wi].push(payload)
+        c.held_waits_msgs[wi].push(frame)
         buffered = true
         break
       }
@@ -1981,11 +2026,22 @@ pub fn EventsHub::held_told(self : EventsHub, key : String, message : base_codec
   }
 }
 
-/// Complete `heldNow` snapshot for a client: emits snapshot messages followed by buffered `heldWaits` in order.
-pub fn EventsHub::finish_held_snapshot(
+/// Deliver a live session event after the caller has committed its effects.
+pub fn EventsHub::held_told(self : EventsHub, key : String, message : base_codec::Json) -> Unit {
+  self.held_frame(key, live_frame(key, message))
+}
+
+/// Deliver a one-line JSON event without replacing escaped UTF-16 values.
+pub fn EventsHub::held_told_json_line(self : EventsHub, key : String, message : String) -> Result[Unit, String] {
+  let frame = match live_json_line_frame(key, message) { Ok(value) => value, Err(e) => return Err(e) }
+  self.held_frame(key, frame)
+  Ok(())
+}
+
+fn EventsHub::finish_held_frames(
   self : EventsHub,
   client_id : Int,
-  snapshots : Array[(String, Array[base_codec::Json])],
+  snapshots : Array[(String, Array[String])],
 ) -> Unit {
   match self.get_client(client_id) {
     None => ()
@@ -2002,20 +2058,7 @@ pub fn EventsHub::finish_held_snapshot(
           if sk == key {
             let mut mi = 0
             while mi < msgs.length() {
-              let msg = match msgs[mi] {
-                base_codec::Json::Obj(fields) => {
-                  let next : Array[(String, base_codec::Json)] = []
-                  let mut fi = 0
-                  while fi < fields.length() {
-                    next.push(fields[fi])
-                    fi = fi + 1
-                  }
-                  base_codec::json_obj_set(next, "key", base_codec::json_str(key))
-                  base_codec::json_obj(next)
-                }
-                other => base_codec::json_obj([("key", base_codec::json_str(key)), ("value", other)])
-              }
-              c.push_event("live", msg)
+              c.push_raw(msgs[mi])
               mi = mi + 1
             }
           }
@@ -2024,7 +2067,7 @@ pub fn EventsHub::finish_held_snapshot(
         let waited = c.held_waits_msgs[ki]
         let mut wi = 0
         while wi < waited.length() {
-          c.push_event("live", waited[wi])
+          c.push_raw(waited[wi])
           wi = wi + 1
         }
         ki = ki + 1
@@ -2033,6 +2076,47 @@ pub fn EventsHub::finish_held_snapshot(
       c.held_waits_msgs.clear()
     }
   }
+}
+
+/// Send snapshots followed by events buffered for each visible session.
+pub fn EventsHub::finish_held_snapshot(
+  self : EventsHub,
+  client_id : Int,
+  snapshots : Array[(String, Array[base_codec::Json])],
+) -> Unit {
+  let client = match self.get_client(client_id) { Some(value) => value, None => return () }
+  if client.closed { return () }
+  let frames : Array[(String, Array[String])] = []
+  for i in 0..<snapshots.length() {
+    let (key, values) = snapshots[i]
+    if !contains_str(client.held_waits_keys, key) { continue }
+    let rendered : Array[String] = []
+    for j in 0..<values.length() { rendered.push(live_frame(key, values[j])) }
+    frames.push((key, rendered))
+  }
+  self.finish_held_frames(client_id, frames)
+}
+
+/// Validate all one-line JSON snapshots before flushing any buffered events.
+pub fn EventsHub::finish_held_snapshot_json_lines(
+  self : EventsHub,
+  client_id : Int,
+  snapshots : Array[(String, Array[String])],
+) -> Result[Unit, String] {
+  let client = match self.get_client(client_id) { Some(value) => value, None => return Ok(()) }
+  if client.closed { return Ok(()) }
+  let frames : Array[(String, Array[String])] = []
+  for i in 0..<snapshots.length() {
+    let (key, values) = snapshots[i]
+    if !contains_str(client.held_waits_keys, key) { continue }
+    let rendered : Array[String] = []
+    for j in 0..<values.length() {
+      match live_json_line_frame(key, values[j]) { Ok(frame) => rendered.push(frame), Err(e) => return Err(e) }
+    }
+    frames.push((key, rendered))
+  }
+  self.finish_held_frames(client_id, frames)
+  Ok(())
 }
 
 /// Disconnect and clean up an SSE client.
