@@ -1815,6 +1815,43 @@ enum LiveRunnerPhase {
   Exited
 }
 
+fn live_runner_codebuddy_startup(kind : station_drivers::RuntimeKind) -> Option[CodebuddyOutputStream] {
+  if !(kind is station_drivers::RuntimeKind::Codebuddy) { return None }
+  match CodebuddyOutputStream::new(0L) { Ok(value) => Some(value), Err(e) => panic(e) }
+}
+
+/// Until the journal gate is wired, a CodeBuddy runner keeps all stdout for
+/// replay. The separate in-memory offset still prevents duplicate parsing.
+fn live_runner_wire_ack_out(kind : station_drivers::RuntimeKind, parsed : Int64) -> Int64 {
+  if kind is station_drivers::RuntimeKind::Codebuddy { 0L } else { parsed }
+}
+
+/// The journal is not yet connected. Only the two ACP opening responses may
+/// affect the live session; all other lines stay in the startup stream.
+fn live_runner_codebuddy_opening_line(phase : LiveRunnerPhase, event : ParsedAgentEvent) -> Bool {
+  match (phase, event) {
+    (LiveRunnerPhase::AcpInit(_, _), ParsedAgentEvent::AcpInitDone) => true
+    (LiveRunnerPhase::AcpOpening(_, _), ParsedAgentEvent::AcpSessionOpened(_)) => true
+    _ => false
+  }
+}
+
+/// A read can finish a partial wire frame of up to MAX_LINE_BYTES and carry
+/// up to one 64 KiB shell read after it. Reserve both before scheduling it.
+/// Once the session ID is known, wait for the journal instead of reading more.
+fn live_runner_startup_can_read(kind : station_drivers::RuntimeKind, phase : LiveRunnerPhase, startup : Option[CodebuddyOutputStream]) -> Bool {
+  if !(kind is station_drivers::RuntimeKind::Codebuddy) { return true }
+  match phase {
+    LiveRunnerPhase::AcpInit(_, _) | LiveRunnerPhase::AcpOpening(_, _) => ()
+    LiveRunnerPhase::Spawning(_, _, _, _, _) | LiveRunnerPhase::Connecting(_) => ()
+    _ => return false
+  }
+  match startup {
+    Some(value) => value.length <= CODEBUDDY_STREAM_BYTES - LIVE_RUNNER_MAX_LINE_BYTES - 65536
+    None => false
+  }
+}
+
 /// Exact delivery commit metadata bound to an outbound runner socket write batch (R6 P1-1..3):
 /// - `handed`: exact `(thread, n, apart)` SQLite delivery tokens (`deliveries` / `letter_deliveries`)
 /// - `carried_ids`: exact `CarriedHandoverPrompt.id` entries carried across `SIGUSR2` handover
@@ -1898,6 +1935,7 @@ struct LiveRunnerSession {
   mcp_config_json : Option[String]
   codex_thread_params_json : Option[String]
   codebuddy_instructions : Option[String]
+  codebuddy_startup : Option[CodebuddyOutputStream]
   cwd : String
   mut rx_chunks : Array[Bytes]
   mut rx_total_bytes : Int
@@ -3975,6 +4013,9 @@ fn live_runner_finish_turn(
   now_ms : Int64,
   wall_ms : Int64,
 ) -> Unit {
+  // Until the journal and receiver are connected, neither the end-turn
+  // transaction nor a same-runner reprompt can consume uncommitted output.
+  if sess.runtime_kind is station_drivers::RuntimeKind::Codebuddy { return }
   if sess.is_acp {
     sess.acp_guard.on_turn_ended()
   } else {
@@ -4204,7 +4245,7 @@ fn live_runner_commit_end_turn(
             }
           } else if sock_id >= 0L && !sess.stopping && !sess.detached_for_handover {
             let keep_opt : Option[Int64] = if sess.adopted_instance_id is Some(_) { Some(0L) } else { None }
-            let ack_line = station_drivers::encode_runner_ack(sess.acked_out, sess.acked_err, keep_opt)
+            let ack_line = station_drivers::encode_runner_ack(live_runner_wire_ack_out(sess.runtime_kind, sess.acked_out), sess.acked_err, keep_opt)
             let _ = live_runner_send_sess(ctx, sess, sock_id, ack_line)
           }
           // 3. Advance actor state & pump next queued prompt (single decision: when reprompt
@@ -4463,6 +4504,10 @@ fn live_runner_flush_ready(
   sock_id : Int64,
   now_ms : Int64,
 ) -> Bool {
+  // No CodeBuddy prompt may leave the station until the startup output and
+  // the prompt itself have entered its durable journal. The current engine
+  // guard remains until the gate and input controller are connected.
+  if sess.runtime_kind is station_drivers::RuntimeKind::Codebuddy { return true }
   match core.agents.hub.actors.get(sess.session_key) {
     Some(actor) => if actor.carry_recovery_hold { return true }
     None => ()
@@ -4903,8 +4948,9 @@ fn live_runner_complete_acp_open(
   false
 }
 
-/// The runner retains the opening response while SQLite is unavailable. Only
-/// a successful identity transaction releases the ACK and the first prompt.
+/// The runner retains the opening response while SQLite is unavailable. A
+/// successful identity transaction completes opening; the journal still holds
+/// stdout acknowledgement and the first prompt.
 fn LiveRunnerManager::retry_codebuddy_open(
   self : LiveRunnerManager,
   ctx : DaemonCtx,
@@ -4933,7 +4979,7 @@ fn LiveRunnerManager::retry_codebuddy_open(
   } else if sess.adopted_instance_id is Some(_) {
     Some(0L)
   } else { None }
-  if !live_runner_send_sess(ctx, sess, sock_id, station_drivers::encode_runner_ack(sess.acked_out, sess.acked_err, keep)) {
+  if !live_runner_send_sess(ctx, sess, sock_id, station_drivers::encode_runner_ack(live_runner_wire_ack_out(sess.runtime_kind, sess.acked_out), sess.acked_err, keep)) {
     live_runner_close_sock(ctx, sess.conn_id, sock_id)
     sess.phase = LiveRunnerPhase::Exited
     self.by_conn_id.remove(sess.conn_id)
@@ -4947,7 +4993,8 @@ fn LiveRunnerManager::retry_codebuddy_open(
     }
     return
   }
-  if live_runner_complete_acp_open(self, ctx, core, sess, info, sock_id, now_ms, wall_ms) {
+  if live_runner_complete_acp_open(self, ctx, core, sess, info, sock_id, now_ms, wall_ms) &&
+  live_runner_startup_can_read(sess.runtime_kind, sess.phase, sess.codebuddy_startup) {
     let _ = ctx.mux_role.call_async_raw(
       builders_core::MuxToken::Tagged(sess.conn_id, LIVE_RUNNER_TOK_UNIX_READ, sock_id),
       "tcp.read",
@@ -4969,6 +5016,10 @@ fn live_runner_handle_agent_line(
   // P1-2: Draining/reclaimed runners (e.g. timed-out compaction) are strictly isolated from active
   // SessionActor state so late Claude `result` / Codex `turn/completed` frames NEVER end a newer turn!
   if mgr.draining.get(sess.conn_id) is Some(_) {
+    return
+  }
+  if sess.runtime_kind is station_drivers::RuntimeKind::Codebuddy &&
+  !live_runner_codebuddy_opening_line(sess.phase, parse_agent_stdout_line(sess.runtime_kind, line)) {
     return
   }
   let actor = core.agents.hub.ensure_actor(sess.session_key, sess.runtime_str)
@@ -5716,6 +5767,7 @@ pub fn LiveRunnerManager::adopt_live_runner_outcome(
     mcp_config_json: None,
     codex_thread_params_json: None,
     codebuddy_instructions: codebuddy_instructions,
+    codebuddy_startup: live_runner_codebuddy_startup(rt_kind),
     cwd: eff_cwd,
     rx_chunks: [],
     rx_total_bytes: 0,
@@ -6491,6 +6543,7 @@ fn LiveRunnerManager::dispatch_prompt(
         mcp_config_json: spec.mcp_config_json,
         codex_thread_params_json: codex_params_opt,
         codebuddy_instructions: if rt_kind is station_drivers::RuntimeKind::Codebuddy { Some(instr) } else { None },
+        codebuddy_startup: live_runner_codebuddy_startup(rt_kind),
         cwd: cwd,
         rx_chunks: [],
         rx_total_bytes: 0,
@@ -7138,6 +7191,11 @@ pub fn LiveRunnerManager::handle_role_done(
             }
             match station_drivers::decode_runner_frame(line) {
               Some(station_drivers::RunnerFrame::Attached(out_off, err_off, _)) => {
+                if sess.runtime_kind is station_drivers::RuntimeKind::Codebuddy && (sess.is_adopted || out_off != 0L) {
+                  fail_close_reason = Some("CodeBuddy startup output needs a verified recovery checkpoint")
+                  exited_now = true
+                  break
+                }
                 if !flush_adopted_batch() {
                   break
                 }
@@ -7210,6 +7268,20 @@ pub fn LiveRunnerManager::handle_role_done(
                 }
               }
               Some(station_drivers::RunnerFrame::Out(stream, at, payload)) => {
+                if sess.runtime_kind is station_drivers::RuntimeKind::Codebuddy && stream != "out" && stream != "err" {
+                  fail_close_reason = Some("invalid CodeBuddy runner output stream")
+                  exited_now = true
+                  break
+                }
+                if stream == "out" && (sess.runtime_kind is station_drivers::RuntimeKind::Codebuddy) {
+                  match sess.codebuddy_startup {
+                    Some(startup) => match startup.feed(at, payload) {
+                      Ok(_) => ()
+                      Err(e) => { fail_close_reason = Some(e); exited_now = true; break }
+                    }
+                    None => { fail_close_reason = Some("CodeBuddy startup output is unavailable"); exited_now = true; break }
+                  }
+                }
                 let end_pos = at + payload.length().to_int64()
                 if sess.adopted_instance_id is Some(_) {
                   if !sess.adopted_db_initialized {
@@ -7347,6 +7419,14 @@ pub fn LiveRunnerManager::handle_role_done(
                 }
               }
               Some(station_drivers::RunnerFrame::Exit(code_opt, sig_opt)) => {
+                if sess.runtime_kind is station_drivers::RuntimeKind::Codebuddy {
+                  // Do not send `done` or commit a turn while stdout is still
+                  // waiting for the journal. A later recovery must handle it.
+                  sess.runner_exited = true
+                  ctx.log("[live-runner] CodeBuddy exit held for journal recovery: " + skey)
+                  exited_now = true
+                  break
+                }
                 let _ = flush_adopted_batch()
                 match sess.adopted_instance_id {
                   Some(inst_id) => {
@@ -7446,8 +7526,8 @@ pub fn LiveRunnerManager::handle_role_done(
             }
           } else {
             // Keep the opening response in the runner until its session ID is
-            // committed. A later retry sends the accumulated ACK and resumes
-            // reads; the full CodeBuddy output gate is still a separate step.
+            // committed. After retry, CodeBuddy stdout remains unacknowledged
+            // and reading pauses until the journal gate is connected.
             if self.codebuddy_open_waiting(skey, conn_id) { return true }
             if ack_dirty {
               // R5 Invariant 2: While a turn is active OR `pending_end_turn` has not committed to SQLite,
@@ -7460,7 +7540,7 @@ pub fn LiveRunnerManager::handle_role_done(
               } else {
                 None
               }
-              let ack_line = station_drivers::encode_runner_ack(sess.acked_out, sess.acked_err, keep_opt)
+              let ack_line = station_drivers::encode_runner_ack(live_runner_wire_ack_out(sess.runtime_kind, sess.acked_out), sess.acked_err, keep_opt)
               if !live_runner_send_sess(ctx, sess, cur_sock, ack_line) {
                 live_runner_close_sock(ctx, conn_id, cur_sock)
                 sess.phase = LiveRunnerPhase::Exited
@@ -7479,12 +7559,14 @@ pub fn LiveRunnerManager::handle_role_done(
                 return true
               }
             }
-            let _ = ctx.mux_role.call_async_raw(
-              builders_core::MuxToken::Tagged(conn_id, LIVE_RUNNER_TOK_UNIX_READ, cur_sock),
-              "tcp.read",
-              base_codec::json_stringify(base_codec::json_obj([("id", base_codec::json_int64(cur_sock))])),
-              None,
-            )
+            if live_runner_startup_can_read(sess.runtime_kind, sess.phase, sess.codebuddy_startup) {
+              let _ = ctx.mux_role.call_async_raw(
+                builders_core::MuxToken::Tagged(conn_id, LIVE_RUNNER_TOK_UNIX_READ, cur_sock),
+                "tcp.read",
+                base_codec::json_stringify(base_codec::json_obj([("id", base_codec::json_int64(cur_sock))])),
+                None,
+              )
+            }
           }
         }
         _ => {
@@ -8128,6 +8210,7 @@ pub fn LiveRunnerManager::compact_session(
         mcp_config_json: spec.mcp_config_json,
         codex_thread_params_json: None,
         codebuddy_instructions: if rt_kind is station_drivers::RuntimeKind::Codebuddy { Some(instr) } else { None },
+        codebuddy_startup: live_runner_codebuddy_startup(rt_kind),
         cwd: cwd,
         rx_chunks: [],
         rx_total_bytes: 0,
