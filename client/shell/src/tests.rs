@@ -105,7 +105,8 @@ fn opens_a_named_pipe_as_a_socket() {
             server.disconnect().unwrap();
         })
     });
-    let (opened, _) = call(97_001, "unix.open", json!({ "path": path }), None);
+    let (opened, _) = call(97_001, "unix.open", json!({ "path": path, "peerPid": std::process::id() }), None);
+    assert_eq!(opened["verifiedPeerPid"], std::process::id());
     let conn = opened["id"].as_u64().unwrap();
     call(97_002, "tcp.write", json!({ "id": conn }), Some(b"ping".to_vec()));
     let (_, got) = call(97_003, "tcp.read", json!({ "id": conn }), None);
@@ -115,6 +116,92 @@ fn opens_a_named_pipe_as_a_socket() {
     assert_eq!(end, json!({ "end": true }));
     call(97_006, "tcp.close", json!({ "id": conn }), None);
     served.join().unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn named_pipe_rejects_a_different_peer_before_exposing_a_handle() {
+    use tokio::io::AsyncReadExt;
+    use tokio::net::windows::named_pipe::ServerOptions;
+
+    let dir = TempDir::new();
+    let shell = Shell::start(dir.path().join("shell"), complete, ctx()).unwrap();
+    let path = format!(r"\\.\pipe\stillfail-shell-peer-test-{}", std::process::id());
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let server = rt.block_on(async { ServerOptions::new().first_pipe_instance(true).create(&path).unwrap() });
+    let served = std::thread::spawn(move || {
+        rt.block_on(async move {
+            let mut server = server;
+            server.connect().await.unwrap();
+            match server.read(&mut [0u8; 1]).await {
+                Ok(0) => (),
+                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe || e.raw_os_error() == Some(109) => (),
+                other => panic!("rejected connection was not closed: {other:?}"),
+            }
+        })
+    });
+    let pid = std::process::id();
+    let other = if pid == 2 { 3 } else { 2 };
+    shell.call(97_200, "unix.open".into(), json!({ "path": path, "peerPid": other }).to_string().as_bytes(), None);
+    let (json, error, _) = answer(97_200);
+    assert!(error.contains("does not match"), "{error}");
+    assert!(json.is_empty(), "a rejected connection must not expose a handle");
+    served.join().unwrap();
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn unix_open_verifies_the_connected_peer_before_exposing_a_handle() {
+    use std::io::Read;
+    use std::os::unix::net::UnixListener;
+
+    let dir = TempDir::new();
+    let path = dir.path().join("peer.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let shell = Shell::start(dir.path().join("shell"), complete, ctx()).unwrap();
+    let path = path.to_string_lossy().into_owned();
+    let pid = std::process::id();
+
+    // Invalid identities are refused before even opening a connection.
+    shell.call(97_100, "unix.open".into(), json!({ "path": path, "peerPid": 0 }).to_string().as_bytes(), None);
+    let (_, error, _) = answer(97_100);
+    assert!(error.contains("peerPid"));
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    listener.set_nonblocking(false).unwrap();
+
+    // A wrong PID closes the connection without returning a writable handle.
+    let other = if pid == 2 { 3 } else { 2 };
+    shell.call(97_101, "unix.open".into(), json!({ "path": path, "peerPid": other }).to_string().as_bytes(), None);
+    let (_, error, _) = answer(97_101);
+    assert!(error.contains("does not match"));
+    let (mut rejected, _) = listener.accept().unwrap();
+    assert_eq!(rejected.read(&mut [0u8; 1]).unwrap(), 0);
+
+    shell.call(97_102, "unix.open".into(), json!({ "path": path, "peerPid": pid }).to_string().as_bytes(), None);
+    let (json, error, _) = answer(97_102);
+    assert_eq!(error, "");
+    let opened: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(opened["verifiedPeerPid"], pid);
+    let handle = opened["id"].as_u64().unwrap();
+    let (mut accepted, _) = listener.accept().unwrap();
+    shell.call(97_103, "tcp.write".into(), json!({ "id": handle }).to_string().as_bytes(), Some(b"ok".to_vec()));
+    assert_eq!(answer(97_103).1, "");
+    let mut bytes = [0u8; 2];
+    accepted.read_exact(&mut bytes).unwrap();
+    assert_eq!(&bytes, b"ok");
+    shell.call(97_104, "tcp.close".into(), json!({ "id": handle }).to_string().as_bytes(), None);
+    assert_eq!(answer(97_104).1, "");
+
+    // Existing callers can still open a socket without asking for a PID.
+    shell.call(97_105, "unix.open".into(), json!({ "path": path }).to_string().as_bytes(), None);
+    let (json, error, _) = answer(97_105);
+    assert_eq!(error, "");
+    let legacy: Value = serde_json::from_str(&json).unwrap();
+    assert!(legacy.get("verifiedPeerPid").is_none());
+    let _ = listener.accept().unwrap();
+    shell.call(97_106, "tcp.close".into(), json!({ "id": legacy["id"] }).to_string().as_bytes(), None);
+    assert_eq!(answer(97_106).1, "");
 }
 
 #[test]

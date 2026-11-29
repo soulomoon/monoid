@@ -1826,6 +1826,19 @@ fn live_runner_wire_ack_out(kind : station_drivers::RuntimeKind, parsed : Int64)
   if kind is station_drivers::RuntimeKind::Codebuddy { 0L } else { parsed }
 }
 
+/// Older shell binaries ignore unknown arguments. Require their explicit
+/// verification reply before sending even an attach frame for CodeBuddy.
+fn live_runner_open_args(kind : station_drivers::RuntimeKind, info : station_drivers::RunnerInfo) -> base_codec::Json {
+  let fields : Array[(String, base_codec::Json)] = [("path", base_codec::json_str(info.socket))]
+  if kind is station_drivers::RuntimeKind::Codebuddy { fields.push(("peerPid", base_codec::json_int(info.runner_pid))) }
+  base_codec::json_obj(fields)
+}
+
+fn live_runner_open_peer_verified(kind : station_drivers::RuntimeKind, pid : Int, response : base_codec::Json) -> Bool {
+  if !(kind is station_drivers::RuntimeKind::Codebuddy) { return true }
+  pid > 1 && dm_json_nonneg_i64(response, "verifiedPeerPid") == Some(pid.to_int64())
+}
+
 /// The journal is not yet connected. Only the two ACP opening responses may
 /// affect the live session; all other lines stay in the startup stream.
 fn live_runner_codebuddy_opening_line(phase : LiveRunnerPhase, event : ParsedAgentEvent) -> Bool {
@@ -2110,6 +2123,7 @@ pub struct LiveRunnerManager {
   carried_prompt_ids : Map[String, Bool]
   restored_prompt_ids : Map[String, Bool]
   codebuddy_held_sessions : Map[String, Bool]
+  codebuddy_connection_holds : Map[String, Bool]
   mut carry_ack_audit_needed : Bool
   mut codebuddy_carry_retry_at : Option[Int64]
   mut codebuddy_carry_retry_delay_ms : Int64
@@ -2141,6 +2155,7 @@ pub fn LiveRunnerManager::new() -> LiveRunnerManager {
     carried_prompt_ids: Map::new(),
     restored_prompt_ids: Map::new(),
     codebuddy_held_sessions: Map::new(),
+    codebuddy_connection_holds: Map::new(),
     carry_ack_audit_needed: false,
     codebuddy_carry_retry_at: None,
     codebuddy_carry_retry_delay_ms: 1000L,
@@ -2415,6 +2430,26 @@ fn verify_spawn_os_identity(
     cur_ticks,
     cur_start_ms,
   )
+}
+
+/// A CodeBuddy ready line must describe the process we spawned and its own
+/// socket before we connect: connecting itself replaces any previous owner.
+fn live_runner_codebuddy_ready_verified(
+  sess : LiveRunnerSession,
+  info : station_drivers::RunnerInfo,
+  data : String,
+  sep : String,
+  verify_spawn_id~ : (Int, Int64, Option[String], Option[Int64]) -> SpawnIdentityVerdict = verify_spawn_os_identity,
+) -> Bool {
+  if !(sess.runtime_kind is station_drivers::RuntimeKind::Codebuddy) { return true }
+  if sess.is_adopted || !nodepath::is_absolute(sep, data) || info.id != sess.runner_id || info.runner_pid != sess.spawn_pid || info.started_at <= 0L {
+    return false
+  }
+  match runner_deterministic_socket_path(data, sep, sess.runner_id, sep == "\\") {
+    Some(expected) => if info.socket != expected { return false }
+    None => return false
+  }
+  verify_spawn_id(sess.spawn_pid, sess.spawn_os_start_ms, sess.spawn_boot_id, sess.spawn_start_ticks) is SpawnIdentityVerdict::ConfirmedSame
 }
 
 /// R23: Encodes a `Spawning`-phase stop marker with real OS kernel identity (NEVER `wall_ms`!):
@@ -5475,6 +5510,11 @@ pub fn LiveRunnerManager::register_adopted_runner_with(
   sess : LiveRunnerSession,
   unauthorized_stop : Bool,
 ) -> AdoptRunnerResult {
+  // Merely opening this socket replaces the previous owner's connection.
+  // CodeBuddy handover cannot yet prove that the old writer was drained.
+  if sess.runtime_kind is station_drivers::RuntimeKind::Codebuddy {
+    return AdoptRunnerResult::Rejected
+  }
   if rinfo.socket.length() == 0 || self.has_non_spawning_runner_id_tracked(rinfo.id) {
     return AdoptRunnerResult::Rejected
   }
@@ -5488,7 +5528,7 @@ pub fn LiveRunnerManager::register_adopted_runner_with(
   let _ = mux_role.call_async_raw(
     builders_core::MuxToken::Tagged(cid, LIVE_RUNNER_TOK_UNIX_OPEN, 0L),
     "unix.open",
-    base_codec::json_stringify(base_codec::json_obj([("path", base_codec::json_str(rinfo.socket))])),
+    base_codec::json_stringify(live_runner_open_args(sess.runtime_kind, rinfo)),
     None,
   )
   if unauthorized_stop {
@@ -5527,6 +5567,11 @@ pub fn LiveRunnerManager::adopt_live_runner_outcome(
   let rt_kind = match station_drivers::runtime_kind_from_str(row.runtime) {
     Some(k) => k
     None => station_drivers::RuntimeKind::Claude
+  }
+  // Leave the old owner and its persisted session untouched until the
+  // CodeBuddy writer and pending deliveries can be handed over together.
+  if rt_kind is station_drivers::RuntimeKind::Codebuddy {
+    return AdoptRunnerResult::Rejected
   }
   let sess_ws = match row.ws {
     Some(w) => if w.length() > 0 { w } else { core.config.home_workspace }
@@ -6680,6 +6725,12 @@ pub fn LiveRunnerManager::handle_sys_event(
           let out_str = bytes_to_str_local(next_out, next_out.length())
           match parse_runner_ready_line(out_str) {
             Some(info) => {
+              if !live_runner_codebuddy_ready_verified(sess, info, ctx.data, ctx.sep) {
+                let _ = child.close()
+                self.by_spawn_ev.remove(ev_id)
+                self.hold_codebuddy_runner_open(ctx, core, sess, -1L, "runner ready identity or socket did not match")
+                return true
+              }
               // R5/R7 Invariant 3: Even when `sess.stopping` or `is_draining` is true, ALWAYS open `info.socket`
               // so we send `{"op":"signal","signal":"TERM","group":true}` + `{"op":"done"}` and let
               // `stillfail-runner` terminate its own child process group (NEVER kill controller first!).
@@ -6710,7 +6761,7 @@ pub fn LiveRunnerManager::handle_sys_event(
               let _ = ctx.mux_role.call_async_raw(
                 builders_core::MuxToken::Tagged(sess.conn_id, LIVE_RUNNER_TOK_UNIX_OPEN, 0L),
                 "unix.open",
-                base_codec::json_stringify(base_codec::json_obj([("path", base_codec::json_str(info.socket))])),
+                base_codec::json_stringify(live_runner_open_args(sess.runtime_kind, info)),
                 None,
               )
               ctx.log("[live-runner] runner ready: " + info.id + " pid=" + info.runner_pid.to_string() + " sock=" + info.socket + " stopping=" + sess.stopping.to_string())
@@ -6739,6 +6790,10 @@ pub fn LiveRunnerManager::handle_sys_event(
           let out_str = bytes_to_str_local(out_buf, out_buf.length())
           match parse_runner_ready_line(out_str) {
             Some(info) => {
+              if !live_runner_codebuddy_ready_verified(sess, info, ctx.data, ctx.sep) {
+                self.hold_codebuddy_runner_open(ctx, core, sess, -1L, "runner ready identity or socket did not match")
+                return true
+              }
               let inst_id = station_whole::WholeAgents::runner_instance_id(info.id, info.runner_pid, info.started_at)
               if !sess.stopping && !is_draining {
                 match core.agents.record_runner_launch(
@@ -6764,7 +6819,7 @@ pub fn LiveRunnerManager::handle_sys_event(
               let _ = ctx.mux_role.call_async_raw(
                 builders_core::MuxToken::Tagged(sess.conn_id, LIVE_RUNNER_TOK_UNIX_OPEN, 0L),
                 "unix.open",
-                base_codec::json_stringify(base_codec::json_obj([("path", base_codec::json_str(info.socket))])),
+                base_codec::json_stringify(live_runner_open_args(sess.runtime_kind, info)),
                 None,
               )
             }
@@ -6787,6 +6842,10 @@ pub fn LiveRunnerManager::handle_sys_event(
                     && rinfo.runner_pid == sess.spawn_pid
                     && rinfo.started_at > 0L
                     && rinfo.socket.length() > 0 {
+                      if !live_runner_codebuddy_ready_verified(sess, rinfo, ctx.data, ctx.sep) {
+                        self.hold_codebuddy_runner_open(ctx, core, sess, -1L, "runner metadata socket did not match")
+                        return true
+                      }
                       if !sess.stopping && !is_draining {
                         let inst_id = station_whole::WholeAgents::runner_instance_id(rinfo.id, rinfo.runner_pid, rinfo.started_at)
                         match core.agents.record_runner_launch(
@@ -6812,7 +6871,7 @@ pub fn LiveRunnerManager::handle_sys_event(
                       let _ = ctx.mux_role.call_async_raw(
                         builders_core::MuxToken::Tagged(sess.conn_id, LIVE_RUNNER_TOK_UNIX_OPEN, 0L),
                         "unix.open",
-                        base_codec::json_stringify(base_codec::json_obj([("path", base_codec::json_str(rinfo.socket))])),
+                        base_codec::json_stringify(live_runner_open_args(sess.runtime_kind, rinfo)),
                         None,
                       )
                       ctx.log("[live-runner] runner stdout closed without ready line, but <rid>.json is live & ConfirmedSame; connecting via " + rinfo.socket)
@@ -6885,6 +6944,35 @@ pub fn LiveRunnerManager::handle_sys_event(
       true
     }
   }
+}
+
+fn LiveRunnerManager::hold_codebuddy_connection(
+  self : LiveRunnerManager,
+  hub : station_sessions::SessionHub,
+  session_key : String,
+  runtime : String,
+) -> Unit {
+  self.codebuddy_connection_holds.set(session_key, true)
+  self.codebuddy_held_sessions.set(session_key, true)
+  let actor = hub.ensure_actor(session_key, runtime)
+  actor.carry_recovery_hold = true
+}
+
+/// Keep the session and its pending work when the shell cannot prove which
+/// runner owns a connection. In particular, never signal an unverified peer.
+fn LiveRunnerManager::hold_codebuddy_runner_open(
+  self : LiveRunnerManager,
+  ctx : DaemonCtx,
+  core : station_whole::WholeCore,
+  sess : LiveRunnerSession,
+  sock_id : Int64,
+  reason : String,
+) -> Unit {
+  if sock_id >= 0L { live_runner_close_sock(ctx, sess.conn_id, sock_id) }
+  sess.phase = LiveRunnerPhase::Exited
+  self.by_conn_id.remove(sess.conn_id)
+  self.hold_codebuddy_connection(core.agents.hub, sess.session_key, sess.runtime_str)
+  ctx.log("[live-runner] CodeBuddy connection held for " + sess.session_key + ": " + reason)
 }
 
 /// Handles `ctx.mux_role` completions for live runner Unix sockets (`LIVE_RUNNER_TOK_UNIX_*`).
@@ -6975,6 +7063,14 @@ pub fn LiveRunnerManager::handle_role_done(
                   Some(base_codec::Json::Num(n, _)) => n.to_int64()
                   _ => -1L
                 }
+                if sess.runtime_kind is station_drivers::RuntimeKind::Codebuddy {
+                  let same_spawn = !sess.is_adopted && info.id == sess.runner_id && info.runner_pid == sess.spawn_pid &&
+                  verify_spawn_os_identity(sess.spawn_pid, sess.spawn_os_start_ms, sess.spawn_boot_id, sess.spawn_start_ticks) is SpawnIdentityVerdict::ConfirmedSame
+                  if usid < 0L || !same_spawn || !live_runner_open_peer_verified(sess.runtime_kind, info.runner_pid, v) {
+                    self.hold_codebuddy_runner_open(ctx, core, sess, usid, "runner identity could not be verified")
+                    return true
+                  }
+                }
                 if usid >= 0L {
                   if sess.stopping || is_draining {
                     // R10 P1-2: Send `attach` BEFORE `signal TERM group:true` so native
@@ -7051,6 +7147,10 @@ pub fn LiveRunnerManager::handle_role_done(
                 }
               }
               Err(e) => {
+                if sess.runtime_kind is station_drivers::RuntimeKind::Codebuddy {
+                  self.hold_codebuddy_runner_open(ctx, core, sess, -1L, "local connection failed: " + e.message)
+                  return true
+                }
                 ctx.log("[live-runner] unix.open failed for " + skey + ": " + e.message)
                 if !sess.is_adopted || sess.stopping {
                   safe_kill_runner_info(info)
@@ -7075,6 +7175,10 @@ pub fn LiveRunnerManager::handle_role_done(
                 }
               }
               _ => {
+                if sess.runtime_kind is station_drivers::RuntimeKind::Codebuddy {
+                  self.hold_codebuddy_runner_open(ctx, core, sess, -1L, "local connection returned no verification")
+                  return true
+                }
                 if !sess.is_adopted {
                   safe_kill_runner_info(info)
                 }
@@ -9678,6 +9782,11 @@ pub fn LiveRunnerManager::restore_carried_pending_prompts_into_hub(
   let mut retry_store = false
   let held = self.codebuddy_held_sessions.keys()
   for i in 0..<held.length() { touched_sessions.set(held[i], true) }
+  let connection_holds = self.codebuddy_connection_holds.keys()
+  for i in 0..<connection_holds.length() {
+    touched_sessions.set(connection_holds[i], true)
+    blocked_sessions.set(connection_holds[i], true)
+  }
   for i in 0..<self.pending_prompts.length() {
     let cp = self.pending_prompts[i]
     let runtime_check = match runtimes.get(cp.session_key) {
