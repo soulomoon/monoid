@@ -14,7 +14,7 @@ Standalone sibling Pion workspace (`pion.toml`) for the full Pion station binary
 - CodeBuddy carry recovery holds the actor and queues newer input until earlier carries are known; transient store errors retry with bounded backoff. Before enabling it, persist work received during the hold across another handover and reconcile runner writes that predate the hold.
 - CodeBuddy handover preserves malformed delivery tokens and holds the affected session. A Node successor must not take that held input until it can preserve the same evidence.
 - Live-runner intake reads disk before persisting early launcher state and refuses conflicting CodeBuddy carry copies or order. Reconcile other handover fields and pending DB acknowledgements across both sources before enabling CodeBuddy handover.
-- Verify each carried prompt's runtime against its session in the store before enabling CodeBuddy handover; imported snapshots can omit or change the runtime field.
+- Carry recovery verifies each prompt's runtime against its session in the store, holding unknown or mismatched identities and retrying transient lookup errors.
 - CodeBuddy receipt helpers can commit a database effect and its event identity in one transaction. They do not restore in-memory actor state or deliver external notifications.
 - CodeBuddy tracked input must release the runner's receipt before clearing its journal delivery. A runner exit leaves input delivery uncertain; do not retry it on a new runner.
 - The CodeBuddy input controller orders runner replies, database receipts, and worker confirmation but is not wired to a live session. Its caller owns the runner's tracked-input protocol and verifies the runner instance on every connection.
@@ -86,3 +86,4 @@ The host authorizes each credential exchange against the current workspace and s
 - `python3 pion/station-main/scripts/test-codebuddy-worker-process.py /tmp/stillfail-station-pion-linux-x64`
 - `python3 pion/station-main/scripts/test-codebuddy-receipts.py /tmp/stillfail-station-pion-linux-x64`
 - `python3 pion/station-main/scripts/test-codebuddy-input-control.py /tmp/stillfail-station-pion-linux-x64 /path/to/stillfail-runner`
+- `python3 pion/station-main/scripts/test-codebuddy-carry-runtime.py /tmp/stillfail-station-pion-linux-x64`
