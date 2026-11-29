@@ -1930,14 +1930,14 @@ pub struct CarriedHandoverPrompt {
   pub invalid_handed : Option[base_codec::Json]
 }
 
-/// Retryable SQLite delivery-ack record created when `LIVE_RUNNER_TOK_UNIX_WRITE` succeeded
-/// (bytes already written to runner) but `Store::mark_handed_delivered` returned a transient error.
-/// Retried on `LiveRunnerManager::tick`; `confirm_carried_prompt_ids` runs ONLY after DB succeeds!
+/// Legacy socket-write metadata waiting for database confirmation or a durable input receipt.
+/// Socket completion alone cannot confirm CodeBuddy input or an unknown session runtime.
 pub struct PendingDbAck {
   pub session_key : String
   pub handed : Array[(Int64, Int64, Bool)]
   pub carried_ids : Array[String]
   pub wall_ms : Int64
+  pub claimed_runtime : Option[String]
 }
 
 /// A failed receipt read is either retryable or ambiguous and held for review.
@@ -1962,6 +1962,7 @@ pub struct LiveRunnerManager {
   carried_prompt_ids : Map[String, Bool]
   restored_prompt_ids : Map[String, Bool]
   codebuddy_held_sessions : Map[String, Bool]
+  mut carry_ack_audit_needed : Bool
   mut codebuddy_carry_retry_at : Option[Int64]
   mut codebuddy_carry_retry_delay_ms : Int64
   handover_carried_actors : Array[String]
@@ -1990,6 +1991,7 @@ pub fn LiveRunnerManager::new() -> LiveRunnerManager {
     carried_prompt_ids: Map::new(),
     restored_prompt_ids: Map::new(),
     codebuddy_held_sessions: Map::new(),
+    carry_ack_audit_needed: false,
     codebuddy_carry_retry_at: None,
     codebuddy_carry_retry_delay_ms: 1000L,
     handover_carried_actors: [],
@@ -3074,10 +3076,8 @@ pub fn resolve_handover_start_outcome(res : Result[Unit, String]) -> HandoverCon
   }
 }
 
-/// R7/R8: Commits a confirmed `UNIX_WRITE` batch's `handed` tokens and `carried_ids`.
-/// Because bytes have ALREADY reached the runner, `carried_ids` are confirmed immediately
-/// regardless of whether `mark_fn` hits a transient SQLite error (preventing replay on handover!).
-/// On `mark_fn` failure, `handed` is deferred to `self.pending_db_acks` and persisted to disk immediately.
+/// Legacy socket-write handling. A future receipt-backed caller may retain the
+/// metadata by setting `preserve_until_receipt`; the live caller does not yet do so.
 pub fn LiveRunnerManager::commit_written_delivery_with(
   self : LiveRunnerManager,
   session_key : String,
@@ -3085,7 +3085,21 @@ pub fn LiveRunnerManager::commit_written_delivery_with(
   wall_ms : Int64,
   mark_fn : (String, Array[(Int64, Int64, Bool)], Int64) -> Result[Unit, String],
   persist_fn : () -> Unit,
+  preserve_until_receipt~ : Bool = false,
+  claimed_runtime~ : Option[String] = None,
 ) -> Bool {
+  if preserve_until_receipt && (finished_commit.handed.length() > 0 || finished_commit.carried_ids.length() > 0) {
+    self.pending_db_acks.push(PendingDbAck::{
+      session_key: session_key,
+      handed: finished_commit.handed,
+      carried_ids: finished_commit.carried_ids,
+      wall_ms: wall_ms,
+      claimed_runtime: claimed_runtime,
+    })
+    self.carry_ack_audit_needed = true
+    persist_fn()
+    return false
+  }
   let removed_prompts = if finished_commit.carried_ids.length() > 0 {
     self.confirm_carried_prompt_ids(finished_commit.carried_ids)
   } else {
@@ -3105,7 +3119,9 @@ pub fn LiveRunnerManager::commit_written_delivery_with(
           handed: finished_commit.handed,
           carried_ids: finished_commit.carried_ids,
           wall_ms: wall_ms,
+          claimed_runtime: claimed_runtime,
         })
+        self.carry_ack_audit_needed = true
         persist_fn()
         false
       }
@@ -3124,6 +3140,7 @@ pub fn LiveRunnerManager::retry_pending_db_acks_with(
   self : LiveRunnerManager,
   mark_fn : (String, Array[(Int64, Int64, Bool)], Int64) -> Result[Unit, String],
   persist_fn : () -> Unit,
+  can_mark~ : (PendingDbAck) -> Bool = fn(_ack) { false },
 ) -> Int {
   if self.pending_db_acks.length() == 0 {
     return 0
@@ -3132,6 +3149,10 @@ pub fn LiveRunnerManager::retry_pending_db_acks_with(
   let mut settled = 0
   for i in 0..<self.pending_db_acks.length() {
     let ack = self.pending_db_acks[i]
+    if !can_mark(ack) {
+      remaining.push(ack)
+      continue
+    }
     match mark_fn(ack.session_key, ack.handed, ack.wall_ms) {
       Ok(_) => {
         settled = settled + 1
@@ -3158,6 +3179,12 @@ fn live_runner_mark_handed_in_store(
   handed : Array[(Int64, Int64, Bool)],
   wall_ms : Int64,
 ) -> Result[Unit, String] {
+  match live_runner_carry_runtime_in_store(core, session_key) {
+    Ok(Some("codebuddy")) => return Err("CodeBuddy input needs its durable receipt")
+    Ok(Some(runtime)) if runtime.length() > 0 => ()
+    Ok(_) => return Err("session runtime is unavailable")
+    Err(CodebuddyCarryCheckError::Retry(e)) | Err(CodebuddyCarryCheckError::Hold(e)) => return Err(e)
+  }
   let tokens : Array[station_store::HandedToken] = []
   for i in 0..<handed.length() {
     let (th, n, apart) = handed[i]
@@ -3231,6 +3258,13 @@ fn live_runner_carry_runtime_in_store(core : station_whole::WholeCore, session_k
   match core.store.require_open() {
     Ok(st) => live_runner_carry_runtime_in_db(st.db, session_key)
     Err(e) => Err(CodebuddyCarryCheckError::Retry(e))
+  }
+}
+
+fn live_runner_can_retry_legacy_ack(core : station_whole::WholeCore, ack : PendingDbAck) -> Bool {
+  match live_runner_carry_runtime_in_store(core, ack.session_key) {
+    Ok(Some(runtime)) => runtime.length() > 0 && runtime != "codebuddy" && match ack.claimed_runtime { Some(claimed) => claimed == runtime; None => true }
+    _ => false
   }
 }
 
@@ -8313,12 +8347,16 @@ pub fn LiveRunnerManager::tick(
       _ => ()
     }
   }
-  // R7 Item 5: Retry any deferred `pending_db_acks` (from transient SQLite errors after `UNIX_WRITE`).
+  // Audit both carry and acknowledgement identity before any deferred legacy commit.
+  if self.carry_ack_audit_needed || self.codebuddy_carry_retry_due(now_ms) {
+    self.restore_carried_pending_prompts(ctx, core, live_config_raw(core, ctx.cfg_raw), now_ms, wall_ms)
+  }
   let settled_acks = self.retry_pending_db_acks_with(
     fn(sk, h, w) { live_runner_mark_handed_in_store(core, sk, h, w) },
     fn() { let _ = self.sync_handover_state_with_ctx(ctx) },
+    can_mark=fn(ack) { !self.carry_ack_audit_needed && !(self.codebuddy_held_sessions.get(ack.session_key) is Some(true)) && live_runner_can_retry_legacy_ack(core, ack) },
   )
-  if self.codebuddy_carry_retry_due(now_ms) || (settled_acks > 0 && (self.pending_prompts.length() > 0 || self.codebuddy_held_sessions.length() > 0)) {
+  if settled_acks > 0 && (self.pending_prompts.length() > 0 || self.codebuddy_held_sessions.length() > 0) {
     self.restore_carried_pending_prompts(ctx, core, live_config_raw(core, ctx.cfg_raw), now_ms, wall_ms)
   }
   // P1-2: Fail-open compaction deadline sweep across all actors.
@@ -8411,12 +8449,14 @@ fn carry_handed_json(hs : Array[(Int64, Int64, Bool)]) -> base_codec::Json {
 fn carry_ack_json(ack : PendingDbAck) -> base_codec::Json {
   let ids : Array[base_codec::Json] = []
   for i in 0..<ack.carried_ids.length() { ids.push(base_codec::json_str(ack.carried_ids[i])) }
-  base_codec::json_obj([
+  let fields : Array[(String, base_codec::Json)] = [
     ("sessionKey", base_codec::json_str(ack.session_key)),
     ("handed", carry_handed_json(ack.handed)),
     ("carriedIds", base_codec::json_arr(ids)),
     ("wallMs", sql_db::int64_to_json(ack.wall_ms)),
-  ])
+  ]
+  match ack.claimed_runtime { Some(value) => fields.push(("runtimeClaim", base_codec::json_str(value))); None => () }
+  base_codec::json_obj(fields)
 }
 
 pub fn LiveRunnerManager::export_handover_state_json(self : LiveRunnerManager) -> base_codec::Json {
@@ -8609,7 +8649,7 @@ fn carry_ack_from_json(item : base_codec::Json) -> Result[PendingDbAck, String] 
     _ => return Err("invalid carried acknowledgement session")
   }
   let handed = match base_codec::json_get(item, "handed") {
-    Some(value) => match codebuddy_carry_handed(value) { Ok(tokens) if tokens.length() > 0 => tokens; _ => return Err("invalid carried acknowledgement tokens") }
+    Some(value) => match codebuddy_carry_handed(value) { Ok(tokens) => tokens; _ => return Err("invalid carried acknowledgement tokens") }
     None => return Err("missing carried acknowledgement tokens")
   }
   let carried_ids : Array[String] = []
@@ -8627,15 +8667,26 @@ fn carry_ack_from_json(item : base_codec::Json) -> Result[PendingDbAck, String] 
     }
     _ => return Err("invalid carried acknowledgement IDs")
   }
+  if handed.length() == 0 && carried_ids.length() == 0 { return Err("empty carried acknowledgement") }
   let wall_ms = match base_codec::json_get(item, "wallMs") {
     None => 0L
     Some(value) => match codebuddy_carry_token_number(value) { Some(n) => n; None => return Err("invalid carried acknowledgement time") }
   }
-  Ok(PendingDbAck::{ session_key: session, handed: handed, carried_ids: carried_ids, wall_ms: wall_ms })
+  let claimed_runtime = match base_codec::json_get(item, "runtimeClaim") {
+    None | Some(base_codec::Json::Null) => None
+    Some(base_codec::Json::Str(value)) => {
+      let bytes = value.to_bytes()
+      if bytes.length() > 4096 { return Err("invalid carried acknowledgement runtime") }
+      for i in 0..<bytes.length() { if bytes[i].to_int() == 0 { return Err("invalid carried acknowledgement runtime") } }
+      Some(value)
+    }
+    _ => return Err("invalid carried acknowledgement runtime")
+  }
+  Ok(PendingDbAck::{ session_key: session, handed: handed, carried_ids: carried_ids, wall_ms: wall_ms, claimed_runtime: claimed_runtime })
 }
 
 fn carry_ack_equal(a : PendingDbAck, b : PendingDbAck) -> Bool {
-  if a.session_key != b.session_key || a.wall_ms != b.wall_ms || a.handed.length() != b.handed.length() || a.carried_ids.length() != b.carried_ids.length() { return false }
+  if a.session_key != b.session_key || a.wall_ms != b.wall_ms || a.claimed_runtime != b.claimed_runtime || a.handed.length() != b.handed.length() || a.carried_ids.length() != b.carried_ids.length() { return false }
   for i in 0..<a.handed.length() { if a.handed[i] != b.handed[i] { return false } }
   for i in 0..<a.carried_ids.length() { if a.carried_ids[i] != b.carried_ids[i] { return false } }
   true
@@ -8942,6 +8993,7 @@ pub fn LiveRunnerManager::import_handover_state_json(self : LiveRunnerManager, j
         if !(imported.get(fingerprint) is Some(true)) {
           imported.set(fingerprint, true)
           self.pending_db_acks.push(ack)
+          self.carry_ack_audit_needed = true
         }
       }
     }
@@ -9178,6 +9230,54 @@ pub fn LiveRunnerManager::restore_carried_pending_prompts_into_hub(
       actor.carry_recovery_hold = true
     }
   }
+  match carry_runtime_fn {
+    Some(check) => {
+      for i in 0..<self.pending_db_acks.length() {
+        let ack = self.pending_db_acks[i]
+        let runtime_check = match runtimes.get(ack.session_key) {
+          Some(value) => value
+          None => {
+            let value = check(ack.session_key)
+            runtimes.set(ack.session_key, value)
+            value
+          }
+        }
+        let mut hold = false
+        let mut actor_runtime = ""
+        match runtime_check {
+          Ok(Some(runtime)) if runtime.length() > 0 => {
+            actor_runtime = runtime
+            if runtime == "codebuddy" {
+              hold = true
+              report_runtime_hold(ack.session_key, "legacy socket acknowledgement has no CodeBuddy input receipt")
+            } else if match ack.claimed_runtime { Some(claimed) => claimed != runtime; None => false } {
+              hold = true
+              report_runtime_hold(ack.session_key, "acknowledgement runtime does not match the session")
+            } else {
+              hub.set_actor_runtime(ack.session_key, runtime)
+            }
+          }
+          Ok(_) => {
+            hold = true
+            report_runtime_hold(ack.session_key, "session runtime is unavailable")
+          }
+          Err(e) => {
+            hold = true
+            match e { CodebuddyCarryCheckError::Retry(message) | CodebuddyCarryCheckError::Hold(message) => report_runtime_hold(ack.session_key, message) }
+            if e is CodebuddyCarryCheckError::Retry(_) { retry_store = true }
+          }
+        }
+        if hold {
+          touched_sessions.set(ack.session_key, true)
+          blocked_sessions.set(ack.session_key, true)
+          let actor = hub.ensure_actor(ack.session_key, actor_runtime)
+          actor.carry_recovery_hold = true
+        }
+      }
+      self.carry_ack_audit_needed = false
+    }
+    None => ()
+  }
   let touched = touched_sessions.keys()
   for i in 0..<touched.length() {
     if sessions_with_carries.get(touched[i]) is Some(true) {
@@ -9192,12 +9292,14 @@ pub fn LiveRunnerManager::restore_carried_pending_prompts_into_hub(
     match hub.actors.get(touched[i]) {
       Some(actor) => {
         actor.carry_recovery_hold = true
-        // An unaccounted started input may already be newer than the carry.
-        for j in 0..<actor.started_entries.length() {
-          let entry = actor.started_entries[j]
-          match entry.meta.carried_id {
-            Some(id) => if !(self.restored_prompt_ids.get(id) is Some(true)) { blocked_sessions.set(touched[i], true) }
-            None => blocked_sessions.set(touched[i], true)
+        if sessions_with_carries.get(touched[i]) is Some(true) {
+          // An unaccounted started input may already be newer than the carry.
+          for j in 0..<actor.started_entries.length() {
+            let entry = actor.started_entries[j]
+            match entry.meta.carried_id {
+              Some(id) => if !(self.restored_prompt_ids.get(id) is Some(true)) { blocked_sessions.set(touched[i], true) }
+              None => blocked_sessions.set(touched[i], true)
+            }
           }
         }
       }
@@ -9337,7 +9439,7 @@ pub fn LiveRunnerManager::restore_carried_pending_prompts(
   now_ms : Int64,
   wall_ms : Int64,
 ) -> Unit {
-  if self.pending_prompts.length() == 0 && self.codebuddy_held_sessions.length() == 0 {
+  if self.pending_prompts.length() == 0 && self.codebuddy_held_sessions.length() == 0 && !self.carry_ack_audit_needed {
     self.codebuddy_carry_retry_at = None
     self.codebuddy_carry_retry_delay_ms = 1000L
     return
@@ -9423,6 +9525,7 @@ pub fn LiveRunnerManager::prepare_handover(
   let _ = self.retry_pending_db_acks_with(
     fn(sk, h, w) { live_runner_mark_handed_in_store(core, sk, h, w) },
     fn() { let _ = self.sync_handover_state_with_ctx(ctx) },
+    can_mark=fn(ack) { !self.carry_ack_audit_needed && !(self.codebuddy_held_sessions.get(ack.session_key) is Some(true)) && live_runner_can_retry_legacy_ack(core, ack) },
   )
   let ho_nonce = match station_sys::random_bytes(4) {
     Ok(rb) => {

@@ -9,6 +9,110 @@ fn codebuddy_test_runtime(_session : String) -> Result[Option[String], Codebuddy
   Ok(Some("codebuddy"))
 }
 
+test "receipt-aware staging preserves unproven CodeBuddy delivery" {
+  let manager = LiveRunnerManager::new()
+  manager.pending_prompts.push(CarriedHandoverPrompt::{
+    id: "carry-only", session_key: "chat:receipt", runtime: "codebuddy", text: "old",
+    is_internal: true, kind: "prompt", handed: [], invalid_handed: None,
+  })
+  let mut marks = 0
+  let mut persists = 0
+  let committed = manager.commit_written_delivery_with(
+    "chat:receipt", WriteCommitMeta::{ handed: [], carried_ids: ["carry-only"] }, 10L,
+    fn(_, _, _) { marks = marks + 1; Ok(()) }, fn() { persists = persists + 1 },
+    preserve_until_receipt=true,
+  )
+  codebuddy_t_expect(!committed && marks == 0 && persists == 1, "socket completion neither marks nor removes an unproven carry")
+  codebuddy_t_expect(manager.pending_prompts.length() == 1 && manager.pending_db_acks.length() == 1 && manager.carry_ack_audit_needed, "carry-only evidence is retained for audit")
+  let restored = LiveRunnerManager::new()
+  codebuddy_t_expect(restored.import_handover_state_json(manager.export_handover_state_json()).is_ok(), "carry-only acknowledgement survives handover encoding")
+  codebuddy_t_expect(restored.pending_prompts.length() == 1 && restored.pending_db_acks.length() == 1 && restored.pending_db_acks[0].handed.length() == 0 && restored.pending_db_acks[0].carried_ids[0] == "carry-only", "the original carry ID survives without invented tokens")
+}
+
+test "an acknowledgement alone holds a CodeBuddy session after restart" {
+  let predecessor = LiveRunnerManager::new()
+  let _ = predecessor.commit_written_delivery_with(
+    "chat:ack-only", WriteCommitMeta::{ handed: [(701L, 101L, false)], carried_ids: [] }, 10L,
+    fn(_, _, _) { panic("unproven input must not be marked") }, fn() {}, preserve_until_receipt=true,
+  )
+  let successor = LiveRunnerManager::new()
+  codebuddy_t_expect(successor.import_handover_state_json(predecessor.export_handover_state_json()).is_ok() && successor.carry_ack_audit_needed, "import requests an audit even without a carried prompt")
+  let hub = station_sessions::SessionHub::new()
+  let mut runtime_reads = 0
+  let _ = successor.restore_carried_pending_prompts_into_hub(hub, carry_runtime_fn=Some(fn(_) {
+    runtime_reads = runtime_reads + 1
+    Ok(Some("codebuddy"))
+  }))
+  let actor = match hub.actors.get("chat:ack-only") { Some(a) => a; None => panic("missing held actor") }
+  codebuddy_t_expect(actor.carry_recovery_hold && runtime_reads == 1 && !successor.carry_ack_audit_needed, "authoritative CodeBuddy identity holds the session")
+  match actor.submit_input("new") { station_sessions::InputRoute::Queue => (), _ => panic("new work must wait") }
+  let mut marks = 0
+  let settled = successor.retry_pending_db_acks_with(fn(_, _, _) { marks = marks + 1; Ok(()) }, fn() {})
+  codebuddy_t_expect(settled == 0 && marks == 0 && successor.pending_db_acks.length() == 1 && actor.started_entries.length() == 0, "without explicit evidence the acknowledgement remains and new work waits")
+  codebuddy_t_expect(!successor.codebuddy_carry_retry_due(999999L), "an ambiguous receipt does not poll")
+}
+
+test "unknown acknowledgement runtime retries and releases an ordinary session" {
+  let manager = LiveRunnerManager::new()
+  for entry in [101L, 102L] {
+    let _ = manager.commit_written_delivery_with(
+      "chat:unknown", WriteCommitMeta::{ handed: [(701L, entry, false)], carried_ids: [] }, 10L,
+      fn(_, _, _) { panic("unknown input must not be marked") }, fn() {}, preserve_until_receipt=true,
+    )
+  }
+  let hub = station_sessions::SessionHub::new()
+  let mut reads = 0
+  let _ = manager.restore_carried_pending_prompts_into_hub(hub, now_ms=100L, carry_runtime_fn=Some(fn(_) {
+    reads = reads + 1
+    Err(CodebuddyCarryCheckError::Retry("database busy"))
+  }))
+  let actor = match hub.actors.get("chat:unknown") { Some(a) => a; None => panic("missing held actor") }
+  let _ = actor.submit_input("new")
+  codebuddy_t_expect(reads == 1 && actor.carry_recovery_hold && manager.codebuddy_carry_retry_due(1100L), "a transient runtime failure holds both acknowledgements with one lookup")
+  let _ = manager.restore_carried_pending_prompts_into_hub(hub, now_ms=1100L, carry_runtime_fn=Some(fn(_) { Ok(Some("claude")) }))
+  codebuddy_t_expect(!actor.carry_recovery_hold && actor.runtime == "claude" && actor.started_entries.length() == 1, "a verified ordinary runtime releases the session")
+  let mut marks = 0
+  let settled = manager.retry_pending_db_acks_with(fn(_, _, _) { marks = marks + 1; Ok(()) }, fn() {}, can_mark=fn(_) { true })
+  codebuddy_t_expect(settled == 2 && marks == 2 && manager.pending_db_acks.length() == 0, "ordinary runtime acknowledgements retain their existing behavior")
+}
+
+test "runtime mismatch holds a legacy acknowledgement with its carry" {
+  let manager = LiveRunnerManager::new()
+  manager.pending_prompts.push(CarriedHandoverPrompt::{
+    id: "carry", session_key: "chat:mismatch", runtime: "codebuddy", text: "old",
+    is_internal: false, kind: "prompt", handed: [(701L, 101L, false)], invalid_handed: None,
+  })
+  let _ = manager.commit_written_delivery_with(
+    "chat:mismatch", WriteCommitMeta::{ handed: [(701L, 101L, false)], carried_ids: ["carry"] }, 10L,
+    fn(_, _, _) { panic("mismatched input must not be marked") }, fn() {}, preserve_until_receipt=true,
+  )
+  let hub = station_sessions::SessionHub::new()
+  let _ = manager.restore_carried_pending_prompts_into_hub(hub, carry_runtime_fn=Some(fn(_) { Ok(Some("claude")) }))
+  let actor = match hub.actors.get("chat:mismatch") { Some(a) => a; None => panic("missing held actor") }
+  let mut marks = 0
+  let settled = manager.retry_pending_db_acks_with(fn(_, _, _) { marks = marks + 1; Ok(()) }, fn() {},
+    can_mark=fn(ack) { !manager.carry_ack_audit_needed && !(manager.codebuddy_held_sessions.get(ack.session_key) is Some(true)) },
+  )
+  codebuddy_t_expect(actor.carry_recovery_hold && settled == 0 && marks == 0 && manager.pending_prompts.length() == 1 && manager.pending_db_acks.length() == 1, "an ordinary database runtime does not override a conflicting carried runtime")
+}
+
+test "a socket acknowledgement retains its runtime claim across restart" {
+  let first = LiveRunnerManager::new()
+  let _ = first.commit_written_delivery_with(
+    "chat:claim", WriteCommitMeta::{ handed: [(701L, 101L, false)], carried_ids: [] }, 10L,
+    fn(_, _, _) { panic("unproven input must not be marked") }, fn() {},
+    preserve_until_receipt=true, claimed_runtime=Some("codebuddy"),
+  )
+  let second = LiveRunnerManager::new()
+  codebuddy_t_expect(second.import_handover_state_json(first.export_handover_state_json()).is_ok(), "runtime claim imports")
+  codebuddy_t_expect(second.pending_db_acks[0].claimed_runtime == Some("codebuddy"), "the original runtime claim is retained")
+  let hub = station_sessions::SessionHub::new()
+  let _ = second.restore_carried_pending_prompts_into_hub(hub, carry_runtime_fn=Some(fn(_) { Ok(Some("claude")) }))
+  let actor = match hub.actors.get("chat:claim") { Some(a) => a; None => panic("missing held actor") }
+  codebuddy_t_expect(actor.carry_recovery_hold && second.codebuddy_held_sessions.get("chat:claim") is Some(true), "an acknowledgement-only runtime mismatch remains held")
+  codebuddy_t_expect(!second.codebuddy_carry_retry_due(999999L), "the mismatch requires reconciliation, not polling")
+}
+
 fn codebuddy_input_test_journal() -> CodebuddyJournal {
   let gate = codebuddy_gate()
   let lane = codebuddy_gate_lane()
@@ -228,7 +332,7 @@ test "CodeBuddy pending database acknowledgement holds later carries" {
     })
   }
   manager.pending_db_acks.push(PendingDbAck::{
-    session_key: "chat:ack", handed: [(701L, 101L, false)], carried_ids: ["written"], wall_ms: 10L,
+    session_key: "chat:ack", handed: [(701L, 101L, false)], carried_ids: ["written"], wall_ms: 10L, claimed_runtime: None,
   })
   manager.restored_prompt_ids.set("written", true)
   let hub = station_sessions::SessionHub::new()
@@ -241,7 +345,8 @@ test "CodeBuddy pending database acknowledgement holds later carries" {
     None => panic("expected held actor")
   }
   codebuddy_t_expect(!manager.codebuddy_carry_retry_due(999999L), "pending acknowledgement is retried by its own path")
-  let settled = manager.retry_pending_db_acks_with(fn(_session, _handed, _wall) { Ok(()) }, fn() {})
+  // Simulate a future receipt-backed reconciliation; production does not approve a legacy CodeBuddy ack.
+  let settled = manager.retry_pending_db_acks_with(fn(_session, _handed, _wall) { Ok(()) }, fn() {}, can_mark=fn(_) { true })
   codebuddy_t_expect(settled == 1, "acknowledgement commits")
   let restored = manager.restore_carried_pending_prompts_into_hub(hub, carry_runtime_fn=Some(codebuddy_test_runtime), now_ms=200L,
     codebuddy_carried_applied_fn=fn(_session, _id) { Ok(false) },
@@ -294,13 +399,14 @@ test "CodeBuddy recovery releases queued work after the last carried acknowledge
     is_internal: false, kind: "prompt", handed: [(701L, 101L, false)], invalid_handed: None,
   })
   manager.pending_db_acks.push(PendingDbAck::{
-    session_key: "chat:last", handed: [(701L, 101L, false)], carried_ids: ["written"], wall_ms: 10L,
+    session_key: "chat:last", handed: [(701L, 101L, false)], carried_ids: ["written"], wall_ms: 10L, claimed_runtime: None,
   })
   let hub = station_sessions::SessionHub::new()
   let _ = manager.restore_carried_pending_prompts_into_hub(hub, carry_runtime_fn=Some(codebuddy_test_runtime))
   let actor = match hub.actors.get("chat:last") { Some(a) => a; None => panic("missing held actor") }
   let _ = actor.submit_input("new")
-  let _ = manager.retry_pending_db_acks_with(fn(_session, _handed, _wall) { Ok(()) }, fn() {})
+  // Simulate a future receipt-backed reconciliation.
+  let _ = manager.retry_pending_db_acks_with(fn(_session, _handed, _wall) { Ok(()) }, fn() {}, can_mark=fn(_) { true })
   codebuddy_t_expect(manager.pending_prompts.length() == 0 && actor.carry_recovery_hold, "the committed carry is removed before release")
   let _ = manager.restore_carried_pending_prompts_into_hub(hub, carry_runtime_fn=Some(codebuddy_test_runtime))
   codebuddy_t_expect(!actor.carry_recovery_hold && actor.started_entries.length() == 1 && actor.started_entries[0].text == "new", "new work starts after the last carry settles")
