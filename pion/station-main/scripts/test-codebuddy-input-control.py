@@ -108,6 +108,7 @@ def main() -> None:
                 CREATE TABLE letter_deliveries (thread INTEGER, n INTEGER, session TEXT, delivered_at INTEGER, PRIMARY KEY (thread, n, session));
                 CREATE TABLE codebuddy_prompt_events (session_key TEXT PRIMARY KEY REFERENCES sessions(key) ON DELETE CASCADE, runner_instance TEXT NOT NULL, revision TEXT NOT NULL, digest TEXT NOT NULL, at_ms TEXT NOT NULL);
                 CREATE TABLE codebuddy_prompt_checkpoints (session_key TEXT PRIMARY KEY REFERENCES sessions(key) ON DELETE CASCADE, digest TEXT NOT NULL);
+                CREATE TABLE codebuddy_live_snapshots (session_key TEXT PRIMARY KEY REFERENCES sessions(key) ON DELETE CASCADE, runner_instance TEXT NOT NULL, revision TEXT NOT NULL, receipt_digest TEXT NOT NULL, snapshot_digest TEXT NOT NULL, journal TEXT NOT NULL, snapshot TEXT NOT NULL, messages TEXT NOT NULL);
                 INSERT INTO deliveries VALUES (701, 101, 'chat:smoke', NULL);
                 INSERT INTO letter_deliveries VALUES (702, 102, 'chat:smoke', NULL);
             """)
@@ -264,6 +265,16 @@ def main() -> None:
                 assert db.execute("SELECT COUNT(*) FROM codebuddy_prompt_checkpoints").fetchone() == (0,)
                 assert db.execute("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'codebuddy_delivery_receipts'").fetchone() == (0,)
                 db.execute("DROP TRIGGER ignore_checkpoint")
+                db.execute("CREATE TRIGGER ignore_snapshot BEFORE INSERT ON codebuddy_live_snapshots BEGIN SELECT RAISE(IGNORE); END")
+            first.send({"op": "apply", "generation": "1", "revision": "1"})
+            assert first.recv()["op"] == "error"
+            with sqlite3.connect(db_path) as db:
+                assert db.execute("SELECT delivered_at FROM deliveries").fetchall() == [(None,)]
+                assert db.execute("SELECT delivered_at FROM letter_deliveries").fetchall() == [(None,)]
+                assert db.execute("SELECT COUNT(*) FROM codebuddy_prompt_events").fetchone() == (0,)
+                assert db.execute("SELECT COUNT(*) FROM codebuddy_live_snapshots").fetchone() == (0,)
+                assert db.execute("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'codebuddy_delivery_receipts'").fetchone() == (0,)
+                db.execute("DROP TRIGGER ignore_snapshot")
                 db.execute("CREATE TABLE codebuddy_delivery_receipts (session_key TEXT PRIMARY KEY REFERENCES sessions(key) ON DELETE CASCADE, runner_instance TEXT NOT NULL, revision TEXT NOT NULL, digest TEXT NOT NULL, previous_runner TEXT)")
                 db.execute("CREATE TRIGGER ignore_receipt BEFORE INSERT ON codebuddy_delivery_receipts BEGIN SELECT RAISE(IGNORE); END")
             first.send({"op": "apply", "generation": "1", "revision": "1"})
@@ -298,6 +309,13 @@ def main() -> None:
             assert json.loads(request(first, {"op": "snapshot"})["line"]) == []
             with sqlite3.connect(db_path) as db:
                 db.execute("UPDATE codebuddy_prompt_events SET digest = ?", (digest,))
+                snapshot = db.execute("SELECT snapshot FROM codebuddy_live_snapshots").fetchone()[0]
+                db.execute("UPDATE codebuddy_live_snapshots SET snapshot = '{}' WHERE session_key = 'chat:smoke'")
+            first.send({"op": "events_applied", "generation": "1", "revision": "1"})
+            assert first.recv()["op"] == "error"
+            assert json.loads(request(first, {"op": "snapshot"})["line"]) == []
+            with sqlite3.connect(db_path) as db:
+                db.execute("UPDATE codebuddy_live_snapshots SET snapshot = ? WHERE session_key = 'chat:smoke'", (snapshot,))
             controllers[-1].kill()
             controllers[-1].wait(timeout=20)
             conn.close()
@@ -367,7 +385,98 @@ def main() -> None:
             with sqlite3.connect(db_path) as db:
                 db.execute("UPDATE codebuddy_prompt_events SET at_ms = '1'")
                 assert db.execute("SELECT COUNT(*) FROM codebuddy_prompt_checkpoints").fetchone() == (1,)
+                snapshot_digest = db.execute("SELECT snapshot_digest FROM codebuddy_live_snapshots").fetchone()[0]
+                db.execute("UPDATE codebuddy_live_snapshots SET snapshot_digest = ?", ("0" * 64,))
+            second.send({"op": "restore_confirmed", "journal": confirmed})
+            assert second.recv()["op"] == "error"
+            with sqlite3.connect(db_path) as db:
+                db.execute("UPDATE codebuddy_live_snapshots SET snapshot_digest = ?", (snapshot_digest,))
             assert transcript.read_bytes() == history
+
+            call = {"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session, "update": {
+                "sessionUpdate": "tool_call", "toolCallId": "one", "title": "read", "rawInput": {"path": "/tmp/x", "secret": "hidden"}, "status": "in_progress",
+            }}}
+            output = copy.deepcopy(confirmed)
+            output["revision"] = "2"
+            output["runnerOffset"] = "1"
+            output["state"]["live"]["phase"] = "working"
+            output["state"]["live"]["open"] = ["call:one"]
+            output["state"]["calls"] = [["one", {"name": "read", "input": {"path": "/tmp/x", "secret": "hidden"}, "startedAt": 2}]]
+            body = {"events": [
+                {"type": "live", "event": {"kind": "phase", "phase": "working"}},
+                {"type": "live", "event": {"kind": "start", "id": "call:one", "step": "tool", "tool": "read", "input": compact(call["params"]["update"]["rawInput"]) }},
+            ], "line": compact(call), "input": None, "outcome": None, "time": "2"}
+            output["delivery"] = {"kind": "output", "body": compact(body)}
+            for trigger in [
+                "CREATE TRIGGER test_live_update BEFORE UPDATE ON codebuddy_live_snapshots BEGIN SELECT RAISE(IGNORE); END",
+                "CREATE TRIGGER test_live_update AFTER UPDATE ON codebuddy_live_snapshots BEGIN UPDATE codebuddy_live_snapshots SET snapshot = '{}' WHERE session_key = NEW.session_key; END",
+            ]:
+                with sqlite3.connect(db_path) as db:
+                    db.execute(trigger)
+                second.send({"op": "live_output", "journal": output})
+                assert second.recv()["op"] == "error"
+                with sqlite3.connect(db_path) as db:
+                    assert db.execute("SELECT revision FROM codebuddy_delivery_receipts").fetchone() == ("1",)
+                    assert db.execute("SELECT revision FROM codebuddy_live_snapshots").fetchone() == ("1",)
+                    db.execute("DROP TRIGGER test_live_update")
+            applied = json.loads(request(second, {"op": "live_output", "journal": output})["line"])
+            assert applied["receipt"] == "applied"
+            view = json.loads(applied["snapshot"])
+            assert view["phase"] == "working" and view["steps"][0]["id"] == "call:one"
+            assert "/tmp/x" in view["steps"][0]["input"] and "hidden" not in view["steps"][0]["input"]
+            assert len(applied["messages"]) == 2
+            replayed = json.loads(request(second, {"op": "live_output", "journal": output})["line"])
+            assert replayed == {**applied, "receipt": "already-applied"}
+            restarted = controller()
+            assert json.loads(request(restarted, {"op": "live_output", "journal": output})["line"]) == replayed
+            with sqlite3.connect(db_path) as db:
+                original_row = db.execute("SELECT journal, snapshot, messages, snapshot_digest FROM codebuddy_live_snapshots").fetchone()
+            assert original_row is not None
+            for field, original in zip(("journal", "snapshot", "messages", "snapshot_digest"), original_row):
+                with sqlite3.connect(db_path) as db:
+                    db.execute(f"UPDATE codebuddy_live_snapshots SET {field} = ?", ("corrupt",))
+                restarted.send({"op": "live_output", "journal": output})
+                assert restarted.recv()["op"] == "error"
+                with sqlite3.connect(db_path) as db:
+                    db.execute(f"UPDATE codebuddy_live_snapshots SET {field} = ?", (original,))
+            conflict = copy.deepcopy(output)
+            conflict["runnerOffset"] = "2"
+            second.send({"op": "live_output", "journal": conflict})
+            assert second.recv()["op"] == "error"
+            blocked = copy.deepcopy(output)
+            blocked["revision"] = "3"
+            blocked["runnerOffset"] = "2"
+            rpc = {"jsonrpc": "2.0", "id": 17, "method": "session/request_permission", "params": {"options": []}}
+            blocked_body = {"events": [], "line": compact(rpc), "input": None, "outcome": None, "time": "3"}
+            blocked["delivery"] = {"kind": "output", "body": compact(blocked_body)}
+            second.send({"op": "live_output", "journal": blocked})
+            assert second.recv()["op"] == "error"
+            blocked_body["line"] = '{"id":17,"id":18,"method":"session/request_permission"}'
+            blocked["delivery"]["body"] = compact(blocked_body)
+            second.send({"op": "live_output", "journal": blocked})
+            assert second.recv()["op"] == "error"
+            blocked_body["line"] = compact(call)
+            blocked_body["events"] = [{"type": "live", "event": {"kind": "delta", "id": "call:one", "field": "text", "text": "pending"}}]
+            blocked["delivery"]["body"] = compact(blocked_body)
+            second.send({"op": "live_output", "journal": blocked})
+            assert second.recv()["op"] == "error"
+            with sqlite3.connect(db_path) as db:
+                assert db.execute("SELECT revision FROM codebuddy_delivery_receipts").fetchone() == ("2",)
+                assert db.execute("SELECT revision FROM codebuddy_live_snapshots").fetchone() == ("2",)
+            blocked_body["line"] = "not JSON"
+            blocked_body["events"] = []
+            blocked["delivery"]["body"] = compact(blocked_body)
+            wrong_turn = copy.deepcopy(blocked)
+            wrong_turn["turn"]["owner"] = "prompt:other"
+            restarted.send({"op": "live_output", "journal": wrong_turn})
+            assert restarted.recv()["op"] == "error"
+            ended_early = copy.deepcopy(blocked)
+            ended_early["turn"]["busy"] = False
+            restarted.send({"op": "live_output", "journal": ended_early})
+            assert restarted.recv()["op"] == "error"
+            quiet = json.loads(request(restarted, {"op": "live_output", "journal": blocked})["line"])
+            assert quiet["receipt"] == "applied" and quiet["messages"] == []
+            assert json.loads(quiet["snapshot"]) == view
 
             barrier = b"barrier\n"
             conn.send(compact({"op": "write", "data": base64.b64encode(barrier).decode()}) + "\n")

@@ -1,0 +1,232 @@
+// Project a durable CodeBuddy event batch without changing the current view.
+// The caller must commit the result and handle the deferred effects before ACK.
+import "js_json"
+
+struct CodebuddyLiveStep {
+  id : String
+  step : String
+  tool : Option[js_json::JValue]
+  input : Array[Int]
+  started_at : Int64
+}
+
+struct CodebuddyLiveProjection {
+  mut phase : Option[String]
+  mut phase_at : Int64
+  mut steps : Array[CodebuddyLiveStep]
+  mut plan : js_json::JValue
+}
+
+struct CodebuddyProjectedBatch {
+  next : CodebuddyLiveProjection
+  messages : Array[String]
+  deferred : Array[js_json::JValue]
+}
+
+fn CodebuddyLiveProjection::new() -> CodebuddyLiveProjection {
+  CodebuddyLiveProjection::{ phase: None, phase_at: 0L, steps: [], plan: js_json::JValue::Arr([]) }
+}
+
+fn codebuddy_live_step_id_valid(id : String, step : String) -> Bool {
+  if step == "tool" { return id.starts_with("call:") && id.length() > 5 }
+  if step == "text" || step == "thinking" { return id.starts_with("said:") && id.ends_with("/" + step) }
+  false
+}
+
+fn codebuddy_live_saying_fields() -> Array[String] {
+  ["description", "toolSummary", "command", "cmd", "CommandLine", "file_path", "path", "Path", "target_file", "target_directory", "DirectoryPath", "Directory", "SearchDirectory", "SearchPath", "pattern", "Pattern", "url", "query", "Query", "prompt", "Prompt", "station", "action", "name", "key", "id", "to", "chat", "title", "file", "method", "Role", "Recipient", "Message"]
+}
+
+/// Match the live view's allowlist and 300-character input preview.
+fn codebuddy_live_brief_input(units : Array[Int], format_number : (Double) -> String) -> Array[Int] {
+  let parsed = match js_json::parse_units(units) {
+    Ok(js_json::JValue::Obj(fields)) => js_json::JValue::Obj(fields)
+    _ => return js_json::chars(units, 300)
+  }
+  let fields : Array[(Array[Int], js_json::JValue)] = []
+  let names = codebuddy_live_saying_fields()
+  for i in 0..<names.length() {
+    let name = names[i]
+    match parsed.get(name) {
+      Some(js_json::JValue::Str(value)) => fields.push((js_json::utf16_units(name), js_json::JValue::Str(js_json::chars(value, 300))))
+      Some(js_json::JValue::Arr(values)) => {
+        let kept : Array[js_json::JValue] = []
+        for j in 0..<values.length() {
+          match values[j] { js_json::JValue::Str(value) => kept.push(js_json::JValue::Str(js_json::chars(value, 300))), _ => () }
+        }
+        fields.push((js_json::utf16_units(name), js_json::JValue::Arr(kept)))
+      }
+      _ => ()
+    }
+  }
+  js_json::utf16_units(js_json::stringify_with_num(js_json::JValue::Obj(fields), format_number))
+}
+
+fn codebuddy_live_step_fields(step : CodebuddyLiveStep, include_time : Bool) -> Array[(String, js_json::JValue)] {
+  let fields : Array[(String, js_json::JValue)] = [("id", codebuddy_jstr(step.id)), ("step", codebuddy_jstr(step.step))]
+  match step.tool { Some(value) => fields.push(("tool", value)), None => () }
+  fields.push(("input", js_json::JValue::Str(step.input)))
+  if include_time { fields.push(("startedAt", js_json::JValue::Num(step.started_at.to_double()))) }
+  fields
+}
+
+/// Store exact UTF-16 strings and decimal timestamps for transactional replay.
+fn CodebuddyLiveProjection::encode(self : CodebuddyLiveProjection, format_number : (Double) -> String) -> String {
+  let steps : Array[js_json::JValue] = []
+  for i in 0..<self.steps.length() {
+    let step = self.steps[i]
+    steps.push(codebuddy_jobj([
+      ("id", codebuddy_jstr(step.id)), ("step", codebuddy_jstr(step.step)),
+      ("tool", match step.tool { Some(value) => value, None => js_json::JValue::Null }),
+      ("input", js_json::JValue::Str(step.input)), ("startedAt", codebuddy_jstr(step.started_at.to_string())),
+    ]))
+  }
+  let phase = match self.phase { Some(value) => codebuddy_jstr(value), None => js_json::JValue::Null }
+  js_json::stringify_with_num(codebuddy_jobj([
+    ("version", codebuddy_jstr("1")), ("phase", phase), ("phaseAt", codebuddy_jstr(self.phase_at.to_string())),
+    ("steps", js_json::JValue::Arr(steps)), ("plan", self.plan),
+  ]), format_number)
+}
+
+fn CodebuddyLiveProjection::decode(raw : String, checkpoint : CodebuddyTranscriptCheckpoint) -> Result[CodebuddyLiveProjection, String] {
+  if raw.to_bytes().length() > CODEBUDDY_COMMIT_BYTES { return Err("CodeBuddy live snapshot exceeds limit") }
+  let value = match codebuddy_json_parse_unique(raw) {
+    Ok(js_json::JValue::Obj(fields)) if fields.length() == 5 => js_json::JValue::Obj(fields)
+    _ => return Err("invalid CodeBuddy live snapshot")
+  }
+  if codebuddy_journal_string(value.get("version")) != Some("1") { return Err("invalid CodeBuddy live snapshot version") }
+  let phase = match value.get("phase") {
+    Some(js_json::JValue::Null) => None
+    Some(js_json::JValue::Str(units)) => match codebuddy_actor_text(units) {
+      Some(value) if value == "requesting" || value == "responding" || value == "working" => Some(value)
+      _ => return Err("invalid CodeBuddy live phase")
+    }
+    _ => return Err("invalid CodeBuddy live phase")
+  }
+  let phase_at = match codebuddy_journal_nonnegative(value.get("phaseAt")) {
+    Some(at) if at <= 9007199254740991L => at
+    _ => return Err("invalid CodeBuddy live phase time")
+  }
+  if phase is None && phase_at != 0L { return Err("invalid CodeBuddy live phase time") }
+  let saved_steps = match value.get("steps") { Some(js_json::JValue::Arr(items)) => items, _ => return Err("invalid CodeBuddy live steps") }
+  let steps : Array[CodebuddyLiveStep] = []
+  for i in 0..<saved_steps.length() {
+    let saved = match saved_steps[i] { js_json::JValue::Obj(fields) if fields.length() == 5 => js_json::JValue::Obj(fields), _ => return Err("invalid CodeBuddy live step") }
+    let id = match saved.get("id") { Some(js_json::JValue::Str(units)) => match codebuddy_actor_text(units) { Some(text) => text, None => return Err("invalid CodeBuddy step ID") }, _ => return Err("invalid CodeBuddy step ID") }
+    let step = match codebuddy_journal_string(saved.get("step")) { Some(text) => text, None => return Err("invalid CodeBuddy step") }
+    if !codebuddy_live_step_id_valid(id, step) { return Err("invalid CodeBuddy step ID") }
+    for j in 0..<steps.length() { if steps[j].id == id { return Err("duplicate CodeBuddy step ID") } }
+    let tool = match saved.get("tool") { Some(js_json::JValue::Null) => None, Some(js_json::JValue::Str(units)) => Some(js_json::JValue::Str(units)), _ => return Err("invalid CodeBuddy tool name") }
+    let input = match saved.get("input") { Some(js_json::JValue::Str(units)) => units, _ => return Err("invalid CodeBuddy tool input") }
+    let started_at = match codebuddy_journal_nonnegative(saved.get("startedAt")) { Some(at) if at <= 9007199254740991L => at, _ => return Err("invalid CodeBuddy step time") }
+    steps.push(CodebuddyLiveStep::{ id: id, step: step, tool: tool, input: input, started_at: started_at })
+  }
+  let plan = match value.get("plan") { Some(js_json::JValue::Arr(items)) => js_json::JValue::Arr(items), _ => return Err("invalid CodeBuddy plan") }
+  let result = CodebuddyLiveProjection::{ phase: phase, phase_at: phase_at, steps: steps, plan: plan }
+  if !result.matches_checkpoint(checkpoint) { return Err("CodeBuddy live snapshot conflicts with parser") }
+  Ok(result)
+}
+
+fn CodebuddyLiveProjection::snapshots(self : CodebuddyLiveProjection, now_ms : Int64, format_number : (Double) -> String) -> Result[Array[String], String] {
+  if now_ms < 0L || now_ms > 9007199254740991L { return Err("invalid CodeBuddy live time") }
+  let steps : Array[js_json::JValue] = []
+  for i in 0..<self.steps.length() { steps.push(codebuddy_jobj(codebuddy_live_step_fields(self.steps[i], true))) }
+  let phase = match self.phase {
+    Some(value) => codebuddy_jobj([("phase", codebuddy_jstr(value)), ("elapsedMs", js_json::JValue::Num((if now_ms > self.phase_at { now_ms - self.phase_at } else { 0L }).to_double()))])
+    None => js_json::JValue::Null
+  }
+  let items = [
+    js_json::stringify_with_num(codebuddy_jobj([("type", codebuddy_jstr("steps")), ("steps", js_json::JValue::Arr(steps)), ("phase", phase)]), format_number),
+    js_json::stringify_with_num(codebuddy_jobj([("type", codebuddy_jstr("work")), ("tasks", js_json::JValue::Arr([])), ("plan", self.plan)]), format_number),
+  ]
+  if items[0].to_bytes().length() + items[1].to_bytes().length() > CODEBUDDY_COMMIT_BYTES { return Err("CodeBuddy live snapshot exceeds limit") }
+  Ok(items)
+}
+
+/// A live snapshot must describe exactly the parser's open steps and phase.
+fn CodebuddyLiveProjection::matches_checkpoint(self : CodebuddyLiveProjection, checkpoint : CodebuddyTranscriptCheckpoint) -> Bool {
+  let live = match checkpoint.state.get("live") { Some(value) => value, None => return false }
+  let phase = match live.get("phase") {
+    Some(js_json::JValue::Null) => None
+    Some(js_json::JValue::Str(units)) => match codebuddy_actor_text(units) { Some(value) => Some(value), None => return false }
+    _ => return false
+  }
+  if phase != self.phase { return false }
+  let opened = match live.get("open") { Some(js_json::JValue::Arr(value)) => value, _ => return false }
+  if opened.length() != self.steps.length() { return false }
+  for i in 0..<opened.length() {
+    let id = match opened[i] { js_json::JValue::Str(units) => match codebuddy_actor_text(units) { Some(value) => value, None => return false }, _ => return false }
+    if self.steps[i].id != id { return false }
+  }
+  true
+}
+
+/// Unknown events and rate updates are returned for their own receivers. A
+/// caller must not acknowledge the journal until those effects are handled.
+fn CodebuddyLiveProjection::stage(
+  self : CodebuddyLiveProjection, events_json : String, checkpoint : CodebuddyTranscriptCheckpoint,
+  at : Int64, format_number : (Double) -> String,
+) -> Result[CodebuddyProjectedBatch, String] {
+  if at < 0L || at > 9007199254740991L || events_json.to_bytes().length() > CODEBUDDY_COMMIT_BYTES { return Err("invalid CodeBuddy live batch") }
+  let events = match codebuddy_json_parse_unique(events_json) { Ok(js_json::JValue::Arr(values)) => values, _ => return Err("invalid CodeBuddy live batch") }
+  let steps : Array[CodebuddyLiveStep] = []
+  for i in 0..<self.steps.length() { steps.push(self.steps[i]) }
+  let next = CodebuddyLiveProjection::{ phase: self.phase, phase_at: self.phase_at, steps: steps, plan: self.plan }
+  let messages : Array[String] = []
+  let deferred : Array[js_json::JValue] = []
+  for i in 0..<events.length() {
+    let item = events[i]
+    let item_type = codebuddy_journal_string(item.get("type"))
+    if item_type != Some("live") {
+      if item_type == Some("turnEnded") { next.phase = None; next.phase_at = 0L }
+      deferred.push(item)
+      continue
+    }
+    let event = match item.get("event") { Some(js_json::JValue::Obj(fields)) => js_json::JValue::Obj(fields), _ => return Err("invalid CodeBuddy live event") }
+    let kind = match codebuddy_journal_string(event.get("kind")) { Some(value) => value, None => return Err("invalid CodeBuddy live event") }
+    if kind == "phase" {
+      let phase = match codebuddy_journal_string(event.get("phase")) {
+        Some(value) if value == "requesting" || value == "responding" || value == "working" => value
+        _ => return Err("invalid CodeBuddy live phase")
+      }
+      next.phase = Some(phase)
+      next.phase_at = at
+      messages.push(js_json::stringify_with_num(codebuddy_jobj([("type", codebuddy_jstr("step")), ("event", event)]), format_number))
+    } else if kind == "start" {
+      let id = match event.get("id") { Some(js_json::JValue::Str(units)) => match codebuddy_actor_text(units) { Some(value) => value, None => return Err("invalid CodeBuddy step ID") }, _ => return Err("invalid CodeBuddy step ID") }
+      let step = match codebuddy_journal_string(event.get("step")) { Some(value) if value == "tool" || value == "text" || value == "thinking" => value, _ => return Err("invalid CodeBuddy step") }
+      if !codebuddy_live_step_id_valid(id, step) { return Err("invalid CodeBuddy step ID") }
+      let tool = match event.get("tool") { Some(js_json::JValue::Str(units)) => Some(js_json::JValue::Str(units)), None => None, _ => return Err("invalid CodeBuddy tool name") }
+      let input = match event.get("input") { Some(js_json::JValue::Str(units)) => codebuddy_live_brief_input(units, format_number), None => [], _ => return Err("invalid CodeBuddy tool input") }
+      let mut started_at = at
+      let kept : Array[CodebuddyLiveStep] = []
+      for j in 0..<next.steps.length() {
+        if next.steps[j].id == id { started_at = next.steps[j].started_at } else { kept.push(next.steps[j]) }
+      }
+      let value = CodebuddyLiveStep::{ id: id, step: step, tool: tool, input: input, started_at: started_at }
+      kept.push(value)
+      next.steps = kept
+      let fields = codebuddy_live_step_fields(value, false)
+      fields.push(("kind", codebuddy_jstr("start")))
+      messages.push(js_json::stringify_with_num(codebuddy_jobj([("type", codebuddy_jstr("step")), ("event", codebuddy_jobj(fields))]), format_number))
+    } else if kind == "end" {
+      let id = match event.get("id") { Some(js_json::JValue::Str(units)) => match codebuddy_actor_text(units) { Some(value) => value, None => return Err("invalid CodeBuddy step ID") }, _ => return Err("invalid CodeBuddy step ID") }
+      let kept : Array[CodebuddyLiveStep] = []
+      for j in 0..<next.steps.length() { if next.steps[j].id != id { kept.push(next.steps[j]) } }
+      if kept.length() != next.steps.length() {
+        next.steps = kept
+        messages.push(js_json::stringify_with_num(codebuddy_jobj([("type", codebuddy_jstr("step")), ("event", event)]), format_number))
+      }
+    } else if kind == "plan" {
+      let plan = match event.get("plan") { Some(js_json::JValue::Arr(items)) => js_json::JValue::Arr(items), _ => return Err("invalid CodeBuddy plan") }
+      next.plan = plan
+      messages.push(js_json::stringify_with_num(codebuddy_jobj([("type", codebuddy_jstr("work")), ("tasks", js_json::JValue::Arr([])), ("plan", plan)]), format_number))
+    } else if kind == "delta" {
+      // The existing live receiver accounts text deltas in its rate buckets.
+      if codebuddy_journal_string(event.get("field")) != Some("output") { deferred.push(item) }
+    } else { deferred.push(item) }
+  }
+  if !next.matches_checkpoint(checkpoint) { return Err("CodeBuddy live snapshot conflicts with parser") }
+  match next.snapshots(at, format_number) { Ok(_) => (), Err(e) => return Err(e) }
+  Ok(CodebuddyProjectedBatch::{ next: next, messages: messages, deferred: deferred })
+}

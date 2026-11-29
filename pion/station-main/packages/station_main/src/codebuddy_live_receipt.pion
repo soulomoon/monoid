@@ -1,0 +1,84 @@
+// A live snapshot is committed with the same receipt as its event batch.
+import "base_codec"
+import "crypto"
+import "js_json"
+import "sql_db"
+
+fn codebuddy_live_snapshot_table(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+  if t.autocommit() { return Err(codebuddy_receipt_error("CodeBuddy live snapshot requires a transaction")) }
+  t.exec("CREATE TABLE IF NOT EXISTS codebuddy_live_snapshots (session_key TEXT PRIMARY KEY REFERENCES sessions(key) ON DELETE CASCADE, runner_instance TEXT NOT NULL, revision TEXT NOT NULL, receipt_digest TEXT NOT NULL, snapshot_digest TEXT NOT NULL, journal TEXT NOT NULL, snapshot TEXT NOT NULL, messages TEXT NOT NULL)")
+}
+
+fn codebuddy_live_checkpoint_raw(journal : CodebuddyJournal, format_number : (Double) -> String) -> String {
+  let confirmed = CodebuddyJournal::{ ..journal, pending: None, delivery: None }
+  codebuddy_journal_encode(confirmed, format_number)
+}
+
+fn codebuddy_live_snapshot_digest(journal : CodebuddyJournal, receipt : String, snapshot : String, messages : String, format_number : (Double) -> String) -> String {
+  let value = codebuddy_jobj([
+    ("version", codebuddy_jstr("codebuddy-live-snapshot-v1")),
+    ("journal", codebuddy_jstr(codebuddy_live_checkpoint_raw(journal, format_number))),
+    ("receipt", codebuddy_jstr(receipt)),
+    ("snapshot", codebuddy_jstr(snapshot)),
+    ("messages", codebuddy_jstr(messages)),
+  ])
+  crypto::sha256_hex(js_json::stringify_with_num(value, format_number).to_bytes())
+}
+
+fn codebuddy_live_prompt_snapshot(journal : CodebuddyJournal, at : Int64, format_number : (Double) -> String) -> Result[String, String] {
+  let delivery = match journal.delivery { Some(value) if value.kind == "prompt" => value, _ => return Err("CodeBuddy prompt delivery is missing") }
+  let body = match codebuddy_json_parse_unique(delivery.body) { Ok(value) => value, Err(e) => return Err(e) }
+  let events = match body.get("events") { Some(value) => js_json::stringify_with_num(value, format_number), None => return Err("CodeBuddy prompt events are missing") }
+  let batch = match CodebuddyLiveProjection::new().stage(events, journal.checkpoint, at, format_number) { Ok(value) => value, Err(e) => return Err(e) }
+  if batch.deferred.length() != 0 { return Err("CodeBuddy prompt has unhandled events") }
+  Ok(batch.next.encode(format_number))
+}
+
+fn codebuddy_live_confirmed_prompt_snapshot(journal : CodebuddyJournal, at : Int64, format_number : (Double) -> String) -> Result[String, String] {
+  if at < 0L || at > 9007199254740991L { return Err("invalid CodeBuddy prompt time") }
+  let snapshot = CodebuddyLiveProjection::{ phase: Some("requesting"), phase_at: at, steps: [], plan: js_json::JValue::Arr([]) }
+  if !snapshot.matches_checkpoint(journal.checkpoint) { return Err("CodeBuddy prompt snapshot conflicts with parser") }
+  Ok(snapshot.encode(format_number))
+}
+
+fn codebuddy_live_snapshot_matches(
+  t : sql_db::Db, key : String, journal : CodebuddyJournal, receipt_digest : String, snapshot : String, messages : String, format_number : (Double) -> String,
+) -> Result[Bool, sql_db::SqlError] {
+  let raw = codebuddy_live_checkpoint_raw(journal, format_number)
+  let digest = codebuddy_live_snapshot_digest(journal, receipt_digest, snapshot, messages, format_number)
+  match t.first("SELECT runner_instance, revision, receipt_digest, snapshot_digest, journal, snapshot, messages FROM codebuddy_live_snapshots WHERE session_key = ?1 LIMIT 1", [base_codec::json_str(key)]) {
+    Ok(Some(row)) => match (row.get("runner_instance"), row.get("revision"), row.get("receipt_digest"), row.get("snapshot_digest"), row.get("journal"), row.get("snapshot"), row.get("messages")) {
+      (Some(base_codec::Json::Str(runner)), Some(base_codec::Json::Str(revision)), Some(base_codec::Json::Str(receipt)), Some(base_codec::Json::Str(saved_digest)), Some(base_codec::Json::Str(saved_journal)), Some(base_codec::Json::Str(saved)), Some(base_codec::Json::Str(saved_messages))) =>
+      Ok(runner == journal.runner_instance && revision == journal.revision.to_string() && receipt == receipt_digest && saved_digest == digest && saved_journal == raw && saved == snapshot && saved_messages == messages)
+      _ => Err(codebuddy_receipt_error("invalid CodeBuddy live snapshot receipt"))
+    }
+    Ok(None) => Ok(false)
+    Err(e) => Err(e)
+  }
+}
+
+fn codebuddy_live_seed_prompt_in_tx(
+  t : sql_db::Db, key : String, journal : CodebuddyJournal, receipt_digest : String, at : Int64, format_number : (Double) -> String,
+) -> Result[Unit, sql_db::SqlError] {
+  let snapshot = match codebuddy_live_prompt_snapshot(journal, at, format_number) { Ok(value) => value, Err(e) => return Err(codebuddy_receipt_error(e)) }
+  let raw = codebuddy_live_checkpoint_raw(journal, format_number)
+  let digest = codebuddy_live_snapshot_digest(journal, receipt_digest, snapshot, "[]", format_number)
+  match t.run("INSERT INTO codebuddy_live_snapshots (session_key, runner_instance, revision, receipt_digest, snapshot_digest, journal, snapshot, messages) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+    [base_codec::json_str(key), base_codec::json_str(journal.runner_instance), base_codec::json_str(journal.revision.to_string()), base_codec::json_str(receipt_digest), base_codec::json_str(digest), base_codec::json_str(raw), base_codec::json_str(snapshot), base_codec::json_str("[]")]) {
+    Ok(1) => ()
+    Ok(_) => return Err(codebuddy_receipt_error("CodeBuddy live snapshot was not saved"))
+    Err(e) => return Err(e)
+  }
+  match codebuddy_live_snapshot_matches(t, key, journal, receipt_digest, snapshot, "[]", format_number) {
+    Ok(true) => Ok(())
+    Ok(false) => Err(codebuddy_receipt_error("CodeBuddy live snapshot changed during commit"))
+    Err(e) => Err(e)
+  }
+}
+
+fn codebuddy_live_prompt_snapshot_matches(
+  t : sql_db::Db, key : String, journal : CodebuddyJournal, receipt_digest : String, at : Int64, format_number : (Double) -> String,
+) -> Result[Bool, sql_db::SqlError] {
+  let snapshot = match codebuddy_live_prompt_snapshot(journal, at, format_number) { Ok(value) => value, Err(e) => return Err(codebuddy_receipt_error(e)) }
+  codebuddy_live_snapshot_matches(t, key, journal, receipt_digest, snapshot, "[]", format_number)
+}
