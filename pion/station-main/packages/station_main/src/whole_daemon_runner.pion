@@ -1946,6 +1946,97 @@ pub enum CodebuddyCarryCheckError {
   Hold(String)
 }
 
+struct CodebuddyPendingOpen {
+  conn_id : Int
+  session_id : Option[String]
+  mut retry_at : Option[Int64]
+  mut retry_delay_ms : Int64
+}
+
+enum CodebuddyOpenDecision {
+  Ready(String)
+  Wait(String)
+  Hold(String)
+}
+
+fn CodebuddyPendingOpen::new(conn_id : Int, session_id : Option[String], retryable : Bool, now_ms : Int64) -> CodebuddyPendingOpen {
+  CodebuddyPendingOpen::{ conn_id: conn_id, session_id: session_id, retry_at: if retryable { Some(now_ms + 1000L) } else { None }, retry_delay_ms: 1000L }
+}
+
+fn CodebuddyPendingOpen::due(self : CodebuddyPendingOpen, now_ms : Int64) -> Bool {
+  match self.retry_at { Some(at) => now_ms >= at, None => false }
+}
+
+fn CodebuddyPendingOpen::retry_later(self : CodebuddyPendingOpen, now_ms : Int64) -> Unit {
+  let next = self.retry_delay_ms * 2L
+  self.retry_delay_ms = if next > 30000L { 30000L } else { next }
+  self.retry_at = Some(now_ms + self.retry_delay_ms)
+}
+
+fn LiveRunnerManager::codebuddy_open_waiting(self : LiveRunnerManager, session_key : String, conn_id : Int) -> Bool {
+  match self.codebuddy_pending_open.get(session_key) { Some(open) => open.conn_id == conn_id, None => false }
+}
+
+fn LiveRunnerManager::begin_codebuddy_open_with(
+  self : LiveRunnerManager,
+  session_key : String,
+  conn_id : Int,
+  expected : Option[String],
+  returned : String,
+  now_ms : Int64,
+  record : (String) -> Result[Unit, CodebuddyCarryCheckError],
+) -> CodebuddyOpenDecision {
+  if self.codebuddy_open_waiting(session_key, conn_id) { return CodebuddyOpenDecision::Wait("") }
+  self.codebuddy_pending_open.remove(session_key)
+  let id = match codebuddy_open_session_id(expected, returned) {
+    Ok(value) => value
+    Err(e) => {
+      self.codebuddy_pending_open.set(session_key, CodebuddyPendingOpen::new(conn_id, None, false, now_ms))
+      return CodebuddyOpenDecision::Hold(e)
+    }
+  }
+  match record(id) {
+    Ok(_) => CodebuddyOpenDecision::Ready(id)
+    Err(CodebuddyCarryCheckError::Retry(e)) => {
+      self.codebuddy_pending_open.set(session_key, CodebuddyPendingOpen::new(conn_id, Some(id), true, now_ms))
+      CodebuddyOpenDecision::Wait(e)
+    }
+    Err(CodebuddyCarryCheckError::Hold(e)) => {
+      self.codebuddy_pending_open.set(session_key, CodebuddyPendingOpen::new(conn_id, Some(id), false, now_ms))
+      CodebuddyOpenDecision::Hold(e)
+    }
+  }
+}
+
+fn LiveRunnerManager::retry_codebuddy_open_with(
+  self : LiveRunnerManager,
+  session_key : String,
+  conn_id : Int,
+  now_ms : Int64,
+  record : (String) -> Result[Unit, CodebuddyCarryCheckError],
+) -> CodebuddyOpenDecision {
+  let pending = match self.codebuddy_pending_open.get(session_key) {
+    Some(value) if value.conn_id == conn_id => value
+    _ => return CodebuddyOpenDecision::Hold("stale CodeBuddy opening")
+  }
+  if !pending.due(now_ms) { return CodebuddyOpenDecision::Wait("") }
+  let id = match pending.session_id { Some(value) => value, None => return CodebuddyOpenDecision::Hold("invalid CodeBuddy opening") }
+  match record(id) {
+    Ok(_) => {
+      self.codebuddy_pending_open.remove(session_key)
+      CodebuddyOpenDecision::Ready(id)
+    }
+    Err(CodebuddyCarryCheckError::Retry(_)) => {
+      pending.retry_later(now_ms)
+      CodebuddyOpenDecision::Wait("")
+    }
+    Err(CodebuddyCarryCheckError::Hold(e)) => {
+      pending.retry_at = None
+      CodebuddyOpenDecision::Hold(e)
+    }
+  }
+}
+
 /// Manages all live `stillfail-runner` child processes and active agent turns for `whole_daemon`.
 /// R6/R7 Invariant 2: Runner instances being stopped move into `draining[conn_id]` so old callbacks
 /// (including `by_spawn_ev -> conn_id`) NEVER collide with or overwrite a newer session instance,
@@ -1956,6 +2047,7 @@ pub struct LiveRunnerManager {
   by_conn_id : Map[Int, String]
   by_spawn_ev : Map[Int64, Int]
   codebuddy_workers : CodebuddyWorkerPool
+  codebuddy_pending_open : Map[String, CodebuddyPendingOpen]
   pending_end_turns : Map[String, ManagerPendingEndTurn]
   pending_compact_write : Map[String, String]
   pending_prompts : Array[CarriedHandoverPrompt]
@@ -1986,6 +2078,7 @@ pub fn LiveRunnerManager::new() -> LiveRunnerManager {
     by_conn_id: Map::new(),
     by_spawn_ev: Map::new(),
     codebuddy_workers: CodebuddyWorkerPool::new(),
+    codebuddy_pending_open: Map::new(),
     pending_end_turns: Map::new(),
     pending_compact_write: Map::new(),
     pending_prompts: [],
@@ -4760,6 +4853,83 @@ pub fn classify_compaction_event(
   }
 }
 
+fn live_runner_complete_acp_open(
+  mgr : LiveRunnerManager,
+  ctx : DaemonCtx,
+  core : station_whole::WholeCore,
+  sess : LiveRunnerSession,
+  info : station_drivers::RunnerInfo,
+  sock_id : Int64,
+  now_ms : Int64,
+  wall_ms : Int64,
+) -> Bool {
+  sess.phase = LiveRunnerPhase::Ready(info, sock_id)
+  if live_runner_flush_ready(mgr, ctx, core, ctx.cfg_raw, sess, sock_id, now_ms) { return true }
+  if !sess.stopping {
+    live_runner_close_sock(ctx, sess.conn_id, sock_id)
+    sess.phase = LiveRunnerPhase::Exited
+  }
+  if sess.current_turn_id is Some(_) {
+    let reason = if sess.stopping { "live policy revoked or drifted before prompt" } else { "runner write queue overflow" }
+    live_runner_finish_turn(mgr, ctx, core, sess, "failed", Some(reason), now_ms, wall_ms)
+  }
+  false
+}
+
+/// The runner retains the opening response while SQLite is unavailable. Only
+/// a successful identity transaction releases the ACK and the first prompt.
+fn LiveRunnerManager::retry_codebuddy_open(
+  self : LiveRunnerManager,
+  ctx : DaemonCtx,
+  core : station_whole::WholeCore,
+  sess : LiveRunnerSession,
+  pending : CodebuddyPendingOpen,
+  now_ms : Int64,
+  wall_ms : Int64,
+) -> Unit {
+  let (info, sock_id) = match sess.phase {
+    LiveRunnerPhase::AcpOpening(value, sock) => (value, sock)
+    _ => return
+  }
+  if sess.stopping || sess.detached_for_handover { return }
+  if pending.conn_id != sess.conn_id { return }
+  let id = match self.retry_codebuddy_open_with(sess.session_key, sess.conn_id, now_ms, fn(value) {
+    codebuddy_record_open(core, sess.session_key, sess.profile_id, value, wall_ms)
+  }) {
+    CodebuddyOpenDecision::Ready(value) => value
+    CodebuddyOpenDecision::Hold(e) => { if e.length() > 0 { ctx.log("[live-runner] CodeBuddy session opening held: " + e) }; return }
+    CodebuddyOpenDecision::Wait(_) => return
+  }
+  sess.runtime_session_id = Some(id)
+  let keep : Option[Int64] = if sess.current_turn_id is Some(_) || sess.pending_end_turn is Some(_) {
+    Some(sess.turn_start_out_offset)
+  } else if sess.adopted_instance_id is Some(_) {
+    Some(0L)
+  } else { None }
+  if !live_runner_send_sess(ctx, sess, sock_id, station_drivers::encode_runner_ack(sess.acked_out, sess.acked_err, keep)) {
+    live_runner_close_sock(ctx, sess.conn_id, sock_id)
+    sess.phase = LiveRunnerPhase::Exited
+    self.by_conn_id.remove(sess.conn_id)
+    match sess.adopted_instance_id { Some(inst_id) => core.agents.set_adopted_instance_active(inst_id, false), None => () }
+    let actor = core.agents.hub.ensure_actor(sess.session_key, sess.runtime_str)
+    actor.has_process = false
+    if sess.current_turn_id is Some(_) {
+      live_runner_finish_turn(self, ctx, core, sess, "failed", Some("runner ack write overflow"), now_ms, wall_ms)
+    } else {
+      let _ = live_runner_finish_compaction(self, ctx, core, Some(sess), sess.session_key, sess.ws, sess.runtime_str, false, Some("runner ack write overflow"), now_ms, wall_ms)
+    }
+    return
+  }
+  if live_runner_complete_acp_open(self, ctx, core, sess, info, sock_id, now_ms, wall_ms) {
+    let _ = ctx.mux_role.call_async_raw(
+      builders_core::MuxToken::Tagged(sess.conn_id, LIVE_RUNNER_TOK_UNIX_READ, sock_id),
+      "tcp.read",
+      base_codec::json_stringify(base_codec::json_obj([("id", base_codec::json_int64(sock_id))])),
+      None,
+    )
+  }
+}
+
 fn live_runner_handle_agent_line(
   mgr : LiveRunnerManager,
   ctx : DaemonCtx,
@@ -4935,23 +5105,24 @@ fn live_runner_handle_agent_line(
       }
     }
     ParsedAgentEvent::AcpSessionOpened(sid) => {
-      if sid.length() > 0 {
+      if !(sess.runtime_kind is station_drivers::RuntimeKind::Codebuddy) && sid.length() > 0 {
         sess.runtime_session_id = Some(sid)
         live_runner_record_runtime_session_id(core, sess.session_key, sess.runtime_str, sid, wall_ms)
       }
       match sess.phase {
         LiveRunnerPhase::AcpOpening(info, sock_id) => {
-          sess.phase = LiveRunnerPhase::Ready(info, sock_id)
-          if !live_runner_flush_ready(mgr, ctx, core, ctx.cfg_raw, sess, sock_id, now_ms) {
-            if !sess.stopping {
-              live_runner_close_sock(ctx, sess.conn_id, sock_id)
-              sess.phase = LiveRunnerPhase::Exited
-            }
-            if sess.current_turn_id is Some(_) {
-              let reason = if sess.stopping { "live policy revoked or drifted before prompt" } else { "runner write queue overflow" }
-              live_runner_finish_turn(mgr, ctx, core, sess, "failed", Some(reason), now_ms, wall_ms)
+          if sess.runtime_kind is station_drivers::RuntimeKind::Codebuddy {
+            match mgr.begin_codebuddy_open_with(sess.session_key, sess.conn_id, sess.runtime_session_id, sid, now_ms, fn(value) {
+              codebuddy_record_open(core, sess.session_key, sess.profile_id, value, wall_ms)
+            }) {
+              CodebuddyOpenDecision::Ready(value) => sess.runtime_session_id = Some(value)
+              CodebuddyOpenDecision::Wait(message) | CodebuddyOpenDecision::Hold(message) => {
+                if message.length() > 0 { ctx.log("[live-runner] CodeBuddy session opening held: " + message) }
+                return
+              }
             }
           }
+          let _ = live_runner_complete_acp_open(mgr, ctx, core, sess, info, sock_id, now_ms, wall_ms)
         }
         _ => ()
       }
@@ -7236,6 +7407,10 @@ pub fn LiveRunnerManager::handle_role_done(
               None => ()
             }
           } else {
+            // Keep the opening response in the runner until its session ID is
+            // committed. A later retry sends the accumulated ACK and resumes
+            // reads; the full CodeBuddy output gate is still a separate step.
+            if self.codebuddy_open_waiting(skey, conn_id) { return true }
             if ack_dirty {
               // R5 Invariant 2: While a turn is active OR `pending_end_turn` has not committed to SQLite,
               // send `keep: Some(sess.turn_start_out_offset)` (aligned with `runner/src/main.rs:687`)
@@ -8253,6 +8428,19 @@ pub fn LiveRunnerManager::tick(
     }
   }
 
+  let opening_keys = self.codebuddy_pending_open.keys()
+  for i in 0..<opening_keys.length() {
+    let key = opening_keys[i]
+    match (self.codebuddy_pending_open.get(key), self.sessions.get(key)) {
+      (Some(pending), Some(sess)) => {
+        let opening = match sess.phase { LiveRunnerPhase::AcpOpening(_, _) => true, _ => false }
+        if pending.conn_id != sess.conn_id || !opening || sess.stopping || sess.detached_for_handover {
+          self.codebuddy_pending_open.remove(key)
+        }
+      }
+      _ => self.codebuddy_pending_open.remove(key)
+    }
+  }
   let keys = self.sessions.keys()
   let idle_candidates : Array[(String, Int64)] = []
   for i in 0..<keys.length() {
@@ -8281,6 +8469,13 @@ pub fn LiveRunnerManager::tick(
         }
       }
       Err(_) => ()
+    }
+    match self.codebuddy_pending_open.get(skey) {
+      Some(pending) if pending.conn_id == sess.conn_id => {
+        self.retry_codebuddy_open(ctx, core, sess, pending, now_ms, wall_ms)
+        continue
+      }
+      _ => ()
     }
     match sess.phase {
       LiveRunnerPhase::Stopping(_, _, _, _) => {

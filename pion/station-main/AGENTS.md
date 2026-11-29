@@ -21,6 +21,7 @@ Standalone sibling Pion workspace (`pion.toml`) for the full Pion station binary
 - CodeBuddy receipt helpers can commit a database effect and its event identity in one transaction. They do not restore in-memory actor state or deliver external notifications.
 - CodeBuddy tracked input must release the runner's receipt before clearing its journal delivery. A runner exit leaves input delivery uncertain; do not retry it on a new runner.
 - The CodeBuddy input controller orders runner replies, database receipts, and worker confirmation but is not wired to a live session. Its caller owns the runner's tracked-input protocol and verifies the runner instance on every connection.
+- A new CodeBuddy ACP session records its exact ID transactionally before its opening response is acknowledged or its first prompt is sent; database failures hold that connection for retry. This does not yet start the journal worker or make prompts safe for handover.
 - CodeBuddy's stream assembler holds split lines without acknowledging them. Pause reads and retain the rejected frame on backpressure; never skip a failed or oversized line.
 - A CodeBuddy worker releases ownership only after stdout EOF and OS exit have both arrived; a Node snapshot additionally requires the producer to be frozen.
 - Keep each CodeBuddy journal lock file after unlock. Node does not take that lock, so handover must also freeze and drain its writer before Pion takes ownership.
