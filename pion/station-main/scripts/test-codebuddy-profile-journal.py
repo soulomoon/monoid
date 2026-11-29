@@ -15,12 +15,13 @@ import tempfile
 
 def main() -> None:
     binary = Path(sys.argv[1]).resolve(strict=True)
+    instance = "codebuddy-runner:123:456"
     with tempfile.TemporaryDirectory(prefix="codebuddy-profile-journal-") as tmp:
         root = Path(tmp)
 
-        def worker(profile: Path, session: str = "session_1") -> subprocess.CompletedProcess[str]:
+        def worker(profile: Path, session: str = "session_1", runner: str = instance) -> subprocess.CompletedProcess[str]:
             return subprocess.run(
-                [str(binary), "--internal-codebuddy-profile-journal", str(profile), session],
+                [str(binary), "--internal-codebuddy-profile-journal", str(profile), session, runner],
                 input="", text=True, capture_output=True, timeout=20, check=False,
             )
 
@@ -62,7 +63,7 @@ def main() -> None:
             env = os.environ.copy()
             env["LD_PRELOAD"] = str(library)
             refused = subprocess.run(
-                [str(binary), "--internal-codebuddy-profile-journal", str(failed_sync), "session_1"],
+                [str(binary), "--internal-codebuddy-profile-journal", str(failed_sync), "session_1", instance],
                 input="", text=True, capture_output=True, timeout=20, check=False, env=env,
             )
             assert refused.returncode != 0 and json.loads(refused.stdout.splitlines()[0])["op"] == "error"
@@ -88,10 +89,27 @@ def main() -> None:
         seed = root / "seed"
         subprocess.run([str(binary), "--smoke-codebuddy-journal", str(seed), "seed"], capture_output=True, text=True, timeout=20, check=True)
         intent = json.loads((seed / ".smoke-session.sf-journal").read_text())
+        foreign_profile = root / "foreign-profile"
+        foreign_sessions = foreign_profile / "codebuddy" / "sessions"
+        foreign_sessions.mkdir(parents=True)
+        foreign_history = foreign_sessions / "smoke-session.jsonl"
+        foreign_checkpoint = foreign_sessions / ".smoke-session.sf-journal"
+        foreign_history.write_bytes((seed / "smoke-session.jsonl").read_bytes())
+        foreign_intent = copy.deepcopy(intent)
+        foreign_intent["transcript"] = str(foreign_history)
+        foreign_checkpoint.write_text(json.dumps(foreign_intent, separators=(",", ":")))
+        before = foreign_checkpoint.read_bytes()
+        refused = worker(foreign_profile, "smoke-session", "codebuddy-runner:124:456")
+        assert refused.returncode != 0 and "runner instance" in json.loads(refused.stdout.splitlines()[0])["message"]
+        assert foreign_history.read_bytes() == b"headAB" and foreign_checkpoint.read_bytes() == before
+        accepted = worker(foreign_profile, "smoke-session")
+        assert accepted.returncode == 0 and foreign_history.read_bytes() == b"headABCD"
+        assert json.loads(foreign_checkpoint.read_text())["pending"] is None
+
         raced = root / "raced"
         raced.mkdir()
         process = subprocess.Popen(
-            [str(binary), "--internal-codebuddy-profile-journal", str(raced), "smoke-session"],
+            [str(binary), "--internal-codebuddy-profile-journal", str(raced), "smoke-session", instance],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
         try:

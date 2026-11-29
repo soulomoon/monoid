@@ -20,12 +20,13 @@ def frames(result: subprocess.CompletedProcess[str]) -> list[dict]:
 def main() -> None:
     binary = Path(sys.argv[1]).resolve(strict=True)
     session = "smoke-session"
+    instance = "codebuddy-runner:123:456"
     with tempfile.TemporaryDirectory(prefix="codebuddy-worker-") as tmp:
         root = Path(tmp)
 
-        def worker(directory: Path, payload: str = "") -> subprocess.CompletedProcess[str]:
+        def worker(directory: Path, payload: str = "", runner: str = instance) -> subprocess.CompletedProcess[str]:
             return subprocess.run(
-                [str(binary), "--internal-codebuddy-journal", str(directory), session],
+                [str(binary), "--internal-codebuddy-journal", str(directory), session, runner],
                 input=payload,
                 text=True,
                 capture_output=True,
@@ -65,6 +66,19 @@ def main() -> None:
             assert "already in use" in frames(refused)[0]["message"]
             assert transcript.read_bytes() == b"headAB"
 
+        # The seed has a pending append. A different runner must be refused
+        # before the child recovers that append or clears its checkpoint.
+        original_checkpoint = checkpoint.read_bytes()
+        refused = worker(directory, runner="codebuddy-runner:124:456")
+        assert refused.returncode != 0 and "runner instance" in frames(refused)[0]["message"]
+        assert transcript.read_bytes() == b"headAB" and checkpoint.read_bytes() == original_checkpoint
+
+        invalid_dir = root / "invalid-runner"
+        invalid_dir.mkdir()
+        refused = worker(invalid_dir, runner="not-an-instance")
+        assert refused.returncode != 0 and "runner instance" in frames(refused)[0]["message"]
+        assert not (invalid_dir / f".{session}.sf-lock").exists()
+
         intent = json.loads(checkpoint.read_text())
         append = copy.deepcopy(intent)
         append.update(revision="2", runnerOffset="20", transcriptSize="11", pending={
@@ -92,6 +106,7 @@ def main() -> None:
             changed.update(revision="4", runnerOffset="23", runnerInstance=foreign_instance)
             refused = worker(directory, encode(changed))
             assert refused.returncode != 0 and [item["op"] for item in frames(refused)] == ["ready", "error"]
+            assert "runner instance" in frames(refused)[-1]["message"]
             assert transcript.read_bytes() == b"headABCDXYZ"
             assert json.loads(checkpoint.read_text())["runnerInstance"] == "codebuddy-runner:123:456"
 
@@ -139,7 +154,7 @@ def main() -> None:
                          transcriptSize="3", pending={"at": "0", "bytes": base64.b64encode(b"new").decode("ascii")},
                          delivery={"kind": "output", "body": delivery_body})
         writer = subprocess.Popen(
-            [str(binary), "--internal-codebuddy-journal", str(delivery_dir), session],
+            [str(binary), "--internal-codebuddy-journal", str(delivery_dir), session, instance],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
         )
         try:
@@ -189,7 +204,7 @@ def main() -> None:
         input_journal.update(transcript=str(input_dir / f"{session}.jsonl"), delivery={"kind": "prompt", "body": input_body})
         input_journal["turn"] = {"busy": True, "aborting": False, "owner": "prompt:1", "steering": []}
         writer = subprocess.Popen(
-            [str(binary), "--internal-codebuddy-journal", str(input_dir), session],
+            [str(binary), "--internal-codebuddy-journal", str(input_dir), session, instance],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
         )
         try:
@@ -248,7 +263,7 @@ def main() -> None:
                            revision="1", runnerOffset="17", transcriptSize="3", pending={
                                "at": "0", "bytes": base64.b64encode(b"new").decode("ascii"),
                            })
-            assert worker(transition_dir, encode(initial)).returncode == 0
+            assert worker(transition_dir, encode(initial), old_instance).returncode == 0
             command = [str(binary), "--internal-codebuddy-rebind", str(transition_dir), session,
                        old_instance, "1", new_instance]
             active = subprocess.run(command, text=True, capture_output=True, timeout=30, check=False)

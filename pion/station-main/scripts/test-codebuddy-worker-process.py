@@ -47,7 +47,7 @@ def main() -> None:
         pool_journal = json.loads((root / ".pool-a.sf-journal").read_text())
         assert pool_journal["revision"] == "1" and pool_journal["delivery"] is None
         reopened = subprocess.run(
-            [str(binary), "--internal-codebuddy-journal", str(root), "smoke-session"],
+            [str(binary), "--internal-codebuddy-journal", str(root), "smoke-session", "codebuddy-runner:123:456"],
             input="",
             text=True,
             capture_output=True,
@@ -80,7 +80,7 @@ def main() -> None:
             )},
         )
         writer = subprocess.Popen(
-            [str(binary), "--internal-codebuddy-journal", str(root), "gate-session"],
+            [str(binary), "--internal-codebuddy-journal", str(root), "gate-session", "codebuddy-runner:123:456"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
         )
         try:

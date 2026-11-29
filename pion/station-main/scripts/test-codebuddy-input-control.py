@@ -136,7 +136,7 @@ def main() -> None:
 
             def worker(payload: object | None = None) -> list[dict]:
                 result = subprocess.run(
-                    [str(pion), "--internal-codebuddy-journal", str(journal_dir), session],
+                    [str(pion), "--internal-codebuddy-journal", str(journal_dir), session, instance],
                     input="" if payload is None else compact(payload) + "\n", text=True, capture_output=True, timeout=20, check=True,
                 )
                 return [json.loads(line) for line in result.stdout.splitlines()]
