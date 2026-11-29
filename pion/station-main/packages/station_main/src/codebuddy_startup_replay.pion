@@ -1,0 +1,113 @@
+// Replay only the already-applied ACP opening responses. Other startup output
+// remains held until the station has an idempotent event receiver.
+import "base_codec"
+import "station_ops"
+
+enum CodebuddyStartupReplayPhase {
+  Idle
+  Writing
+  Confirming
+  Finished
+}
+
+struct CodebuddyStartupReplay {
+  session_id : String
+  header_size : Int64
+  mut phase : CodebuddyStartupReplayPhase
+  mut expected : Int
+  mut revision : Int64
+  mut confirmed_offset : Int64
+  mut pending_offset : Int64
+}
+
+fn CodebuddyStartupReplay::new(session_id : String, gate : CodebuddyOutputGate) -> Result[CodebuddyStartupReplay, String] {
+  if !gate.is_idle() || gate.session_id != session_id || gate.revision != 1L || gate.runner_offset != 0L {
+    return Err("CodeBuddy startup replay requires a confirmed header")
+  }
+  Ok(CodebuddyStartupReplay::{
+    session_id: session_id, header_size: gate.transcript_size, phase: CodebuddyStartupReplayPhase::Idle,
+    expected: 0, revision: 1L, confirmed_offset: 0L, pending_offset: 0L,
+  })
+}
+
+fn codebuddy_startup_response_valid(raw : String, expected : Int, session_id : String) -> Bool {
+  let value = match station_ops::parse_handover_json(raw) { Ok(v) => v, Err(_) => return false }
+  match base_codec::json_get(value, "jsonrpc") {
+    Some(base_codec::Json::Str("2.0")) => ()
+    _ => return false
+  }
+  if base_codec::json_get(value, "method") is Some(_) || base_codec::json_get(value, "error") is Some(_) {
+    return false
+  }
+  let result = match base_codec::json_get(value, "result") {
+    Some(base_codec::Json::Obj(fields)) => base_codec::Json::Obj(fields)
+    _ => return false
+  }
+  match (expected, base_codec::json_get(value, "id")) {
+    (0, Some(base_codec::Json::Str("init"))) => true
+    (1, Some(base_codec::Json::Str("open"))) => match base_codec::json_get(result, "sessionId") {
+      Some(base_codec::Json::Str(value)) => value == session_id
+      _ => false
+    }
+    _ => false
+  }
+}
+
+/// Queue exactly one line. The gate blocks a second line until confirmation.
+fn CodebuddyStartupReplay::pump(
+  self : CodebuddyStartupReplay,
+  stream : CodebuddyOutputStream,
+  gate : CodebuddyOutputGate,
+  wall_ms : Int64,
+  format_number : (Double) -> String,
+  enqueue : (String) -> Result[Unit, String],
+) -> Result[Unit, String] {
+  if !(self.phase is CodebuddyStartupReplayPhase::Idle) || !gate.is_idle() { return Err("CodeBuddy startup replay is busy") }
+  let (before, _) = stream.position()
+  if before != self.confirmed_offset { return Err("CodeBuddy startup replay offset changed") }
+  let count = match stream.drain(gate, wall_ms, format_number, enqueue) {
+    Ok(CodebuddyStreamDrain::Ready(n)) | Ok(CodebuddyStreamDrain::Blocked(n)) => n
+    Err(e) => return Err(e)
+  }
+  let (after, _) = stream.position()
+  if count != 1 || after <= before { return Err("CodeBuddy opening response is missing or blocked") }
+  self.pending_offset = after
+  self.phase = CodebuddyStartupReplayPhase::Writing
+  Ok(())
+}
+
+/// Only an exact, effect-free opening response can be confirmed here. The
+/// returned offset is safe to acknowledge only after the worker confirms it.
+fn CodebuddyStartupReplay::on_event(
+  self : CodebuddyStartupReplay,
+  gate : CodebuddyOutputGate,
+  event : CodebuddyWorkerProcessEvent,
+  confirm : (Int64) -> Result[Unit, String],
+) -> Result[Option[Int64], String] {
+  match (self.phase, event) {
+    (CodebuddyStartupReplayPhase::Writing, CodebuddyWorkerProcessEvent::Durable(revision, offset))
+    if revision == self.revision + 1L && offset == self.pending_offset => {
+      let batch = match gate.durable(revision, offset) { Ok(v) => v, Err(e) => return Err(e) }
+      let line = match batch.source_line { Some(v) => v, None => return Err("CodeBuddy startup response is missing") }
+      if batch.kind != "output" || batch.events_json != "[]" || batch.journal.transcript_size != self.header_size ||
+      !codebuddy_startup_response_valid(line, self.expected, self.session_id) {
+        return Err("CodeBuddy startup output requires event recovery")
+      }
+      match confirm(revision) { Ok(_) => (), Err(e) => return Err(e) }
+      self.phase = CodebuddyStartupReplayPhase::Confirming
+      Ok(None)
+    }
+    (CodebuddyStartupReplayPhase::Confirming, CodebuddyWorkerProcessEvent::Confirmed(revision, offset))
+    if revision == self.revision + 1L && offset == self.pending_offset => {
+      match gate.confirmed(revision, offset) { Ok(_) => (), Err(e) => return Err(e) }
+      self.revision = revision
+      self.confirmed_offset = offset
+      self.expected = self.expected + 1
+      self.phase = if self.expected == 2 { CodebuddyStartupReplayPhase::Finished } else { CodebuddyStartupReplayPhase::Idle }
+      Ok(Some(offset))
+    }
+    (_, CodebuddyWorkerProcessEvent::Failed(message)) => Err(message)
+    (_, CodebuddyWorkerProcessEvent::Exited(_)) => Err("CodeBuddy journal worker exited during startup replay")
+    _ => Err("unexpected CodeBuddy startup replay event")
+  }
+}

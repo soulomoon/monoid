@@ -49,7 +49,9 @@ def main() -> None:
         assert bootstrap_header["type"] == "session" and bootstrap_header["id"] == "bootstrap-session"
         assert bootstrap_header["codebuddyUserHome"] == str(root) and bootstrap_header["codebuddyConfig"] == str(root)
         bootstrap_checkpoint = json.loads((bootstrap_dir / ".bootstrap-session.sf-journal").read_text())
-        assert bootstrap_checkpoint["revision"] == "1" and bootstrap_checkpoint["runnerOffset"] == "0"
+        init = b'{"jsonrpc":"2.0","id":"init","result":{}}\n'
+        opened = b'{"jsonrpc":"2.0","id":"open","result":{"sessionId":"bootstrap-session"}}\n'
+        assert bootstrap_checkpoint["revision"] == "3" and bootstrap_checkpoint["runnerOffset"] == str(len(init + opened))
         assert bootstrap_checkpoint["pending"] is None and bootstrap_checkpoint["delivery"] is None
         pool_journal = json.loads((root / ".pool-a.sf-journal").read_text())
         assert pool_journal["revision"] == "1" and pool_journal["delivery"] is None

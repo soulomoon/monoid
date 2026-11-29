@@ -1820,10 +1820,10 @@ fn live_runner_codebuddy_startup(kind : station_drivers::RuntimeKind) -> Option[
   match CodebuddyOutputStream::new(0L) { Ok(value) => Some(value), Err(e) => panic(e) }
 }
 
-/// Until the journal gate is wired, a CodeBuddy runner keeps all stdout for
-/// replay. The separate in-memory offset still prevents duplicate parsing.
-fn live_runner_wire_ack_out(kind : station_drivers::RuntimeKind, parsed : Int64) -> Int64 {
-  if kind is station_drivers::RuntimeKind::Codebuddy { 0L } else { parsed }
+/// CodeBuddy may acknowledge only offsets confirmed by its journal; the
+/// separate parsed offset prevents duplicate in-memory processing.
+fn live_runner_wire_ack_out(kind : station_drivers::RuntimeKind, parsed : Int64, durable : Int64) -> Int64 {
+  if kind is station_drivers::RuntimeKind::Codebuddy { durable } else { parsed }
 }
 
 /// Older shell binaries ignore unknown arguments. Require their explicit
@@ -1839,8 +1839,8 @@ fn live_runner_open_peer_verified(kind : station_drivers::RuntimeKind, pid : Int
   pid > 1 && dm_json_nonneg_i64(response, "verifiedPeerPid") == Some(pid.to_int64())
 }
 
-/// The journal is not yet connected. Only the two ACP opening responses may
-/// affect the live session; all other lines stay in the startup stream.
+/// Only the two ACP opening responses may affect the live session before
+/// journal replay; all other lines stay in the startup stream.
 fn live_runner_codebuddy_opening_line(phase : LiveRunnerPhase, event : ParsedAgentEvent) -> Bool {
   match (phase, event) {
     (LiveRunnerPhase::AcpInit(_, _), ParsedAgentEvent::AcpInitDone) => true
@@ -1955,6 +1955,7 @@ struct LiveRunnerSession {
   mut out_line_buf : Bytes
   mut err_line_buf : Bytes
   mut acked_out : Int64
+  mut codebuddy_durable_out : Int64
   mut acked_err : Int64
   mut out_at : Int64
   mut err_at : Int64
@@ -4284,7 +4285,7 @@ fn live_runner_commit_end_turn(
             }
           } else if sock_id >= 0L && !sess.stopping && !sess.detached_for_handover {
             let keep_opt : Option[Int64] = if sess.adopted_instance_id is Some(_) { Some(0L) } else { None }
-            let ack_line = station_drivers::encode_runner_ack(live_runner_wire_ack_out(sess.runtime_kind, sess.acked_out), sess.acked_err, keep_opt)
+            let ack_line = station_drivers::encode_runner_ack(live_runner_wire_ack_out(sess.runtime_kind, sess.acked_out, sess.codebuddy_durable_out), sess.acked_err, keep_opt)
             let _ = live_runner_send_sess(ctx, sess, sock_id, ack_line)
           }
           // 3. Advance actor state & pump next queued prompt (single decision: when reprompt
@@ -5064,7 +5065,7 @@ fn LiveRunnerManager::retry_codebuddy_open(
   } else if sess.adopted_instance_id is Some(_) {
     Some(0L)
   } else { None }
-  if !live_runner_send_sess(ctx, sess, sock_id, station_drivers::encode_runner_ack(live_runner_wire_ack_out(sess.runtime_kind, sess.acked_out), sess.acked_err, keep)) {
+  if !live_runner_send_sess(ctx, sess, sock_id, station_drivers::encode_runner_ack(live_runner_wire_ack_out(sess.runtime_kind, sess.acked_out, sess.codebuddy_durable_out), sess.acked_err, keep)) {
     live_runner_close_sock(ctx, sess.conn_id, sock_id)
     sess.phase = LiveRunnerPhase::Exited
     self.by_conn_id.remove(sess.conn_id)
@@ -5875,6 +5876,7 @@ pub fn LiveRunnerManager::adopt_live_runner_outcome(
     out_line_buf: Bytes::new(0),
     err_line_buf: Bytes::new(0),
     acked_out: 0L,
+    codebuddy_durable_out: 0L,
     acked_err: 0L,
     out_at: -1L,
     err_at: -1L,
@@ -6676,6 +6678,7 @@ fn LiveRunnerManager::dispatch_prompt(
         out_line_buf: Bytes::new(0),
         err_line_buf: Bytes::new(0),
         acked_out: 0L,
+        codebuddy_durable_out: 0L,
         acked_err: 0L,
         out_at: -1L,
         err_at: -1L,
@@ -6719,6 +6722,32 @@ pub fn LiveRunnerManager::handle_codebuddy_worker_sys_event(
   self.codebuddy_workers.handle_sys_event(ev_id, sev)
 }
 
+fn LiveRunnerManager::ack_codebuddy_startup(
+  self : LiveRunnerManager,
+  ctx : DaemonCtx,
+  sess : LiveRunnerSession,
+  offset : Int64,
+) -> Result[Unit, String] {
+  let (info, sock) = match sess.phase {
+    LiveRunnerPhase::Ready(value, id) => (value, id)
+    _ => return Err("CodeBuddy runner is not ready for startup acknowledgement")
+  }
+  if sess.stopping || sess.detached_for_handover || ctx.is_stopping() ||
+  self.codebuddy_held_sessions.get(sess.session_key) is Some(true) ||
+  !live_runner_codebuddy_ready_verified(sess, info, ctx.data, ctx.sep) ||
+  offset <= sess.codebuddy_durable_out || offset > sess.acked_out {
+    return Err("CodeBuddy startup acknowledgement identity or offset changed")
+  }
+  let keep : Option[Int64] = if sess.current_turn_id is Some(_) || sess.pending_end_turn is Some(_) {
+    Some(sess.turn_start_out_offset)
+  } else if sess.adopted_instance_id is Some(_) { Some(0L) } else { None }
+  if !live_runner_send_sess(ctx, sess, sock, station_drivers::encode_runner_ack(offset, sess.acked_err, keep)) {
+    return Err("CodeBuddy startup acknowledgement could not be queued")
+  }
+  sess.codebuddy_durable_out = offset
+  Ok(())
+}
+
 /// Only the matching session and connection can consume these worker events.
 /// A failure retains the session and stops the worker without acknowledging
 /// any runner output or delivering a prompt.
@@ -6735,19 +6764,24 @@ fn LiveRunnerManager::drive_codebuddy_journal_events(
     let exited = event is CodebuddyWorkerProcessEvent::Exited(_)
     match (self.codebuddy_launch_journals.get(session_key), self.sessions.get(session_key)) {
       (Some(launch), Some(sess)) if !launch.failed && launch.conn_id == sess.conn_id => {
-        let result = match launch.bootstrap {
-          Some(bootstrap) => bootstrap.on_event(
-            event, wall_ms, js_json::num_text,
+        let result = match sess.codebuddy_startup {
+          Some(stream) => launch.on_worker_event(
+            stream, event, wall_ms, js_json::num_text,
             fn(raw) { pool.enqueue(session_key, raw) },
             fn(revision) { pool.confirm_delivery(session_key, revision) },
           )
-          None => Err("CodeBuddy journal started without its session")
+          None => Err("CodeBuddy startup output is missing")
         }
         match result {
-          Ok(_) => match launch.bootstrap {
-            Some(bootstrap) if bootstrap.phase is CodebuddyBootstrapPhase::Ready => ctx.log("[live-runner] CodeBuddy history header is durable for " + session_key)
-            _ => ()
+          Ok(Some(offset)) => match self.ack_codebuddy_startup(ctx, sess, offset) {
+            Ok(_) => ()
+            Err(e) => {
+              launch.failed = true
+              pool.abort(session_key)
+              self.hold_codebuddy_runner_open(ctx, core, sess, live_runner_sock_of(sess.phase), e)
+            }
           }
+          Ok(None) => ()
           Err(e) => {
             launch.failed = true
             pool.abort(session_key)
@@ -7832,8 +7866,8 @@ pub fn LiveRunnerManager::handle_role_done(
             }
           } else {
             // Keep the opening response in the runner until its session ID is
-            // committed. After retry, CodeBuddy stdout remains unacknowledged
-            // and reading pauses until the journal gate is connected.
+            // committed. CodeBuddy stdout remains held until the journal
+            // confirms each already-applied opening response.
             if self.codebuddy_open_waiting(skey, conn_id) { return true }
             if ack_dirty {
               // R5 Invariant 2: While a turn is active OR `pending_end_turn` has not committed to SQLite,
@@ -7846,7 +7880,7 @@ pub fn LiveRunnerManager::handle_role_done(
               } else {
                 None
               }
-              let ack_line = station_drivers::encode_runner_ack(live_runner_wire_ack_out(sess.runtime_kind, sess.acked_out), sess.acked_err, keep_opt)
+              let ack_line = station_drivers::encode_runner_ack(live_runner_wire_ack_out(sess.runtime_kind, sess.acked_out, sess.codebuddy_durable_out), sess.acked_err, keep_opt)
               if !live_runner_send_sess(ctx, sess, cur_sock, ack_line) {
                 live_runner_close_sock(ctx, conn_id, cur_sock)
                 sess.phase = LiveRunnerPhase::Exited
@@ -8523,6 +8557,7 @@ pub fn LiveRunnerManager::compact_session(
         out_line_buf: Bytes::new(0),
         err_line_buf: Bytes::new(0),
         acked_out: 0L,
+        codebuddy_durable_out: 0L,
         acked_err: 0L,
         out_at: -1L,
         err_at: -1L,
