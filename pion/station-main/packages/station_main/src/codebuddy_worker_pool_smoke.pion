@@ -18,9 +18,10 @@ fn run_codebuddy_worker_pool_smoke(executable : String, root : String) -> Int {
     checkpoint: CodebuddyTranscript::new("pool-a", false).checkpoint(),
     runner_instance: runner, previous_runner: None, runner_offset: 12L,
     transcript_size: 4L, revision: 1L,
-    pending: Some(CodebuddyPendingAppend::{ at: 0L, bytes: "pool".to_bytes() }), delivery: None,
+    pending: Some(CodebuddyPendingAppend::{ at: 0L, bytes: "pool".to_bytes() }),
+    delivery: Some(CodebuddyDelivery::{ kind: "output", body: "{\"events\":[],\"line\":\"line\",\"input\":null,\"outcome\":null,\"time\":\"1\"}" }),
   }
-  let saved = CodebuddyJournal::{ ..staged, pending: None }
+  let saved = CodebuddyJournal::{ ..staged, pending: None, delivery: None }
   match pool.start("chat:pool-a", executable, root, "pool-a", runner, sep) {
     Ok(_) => ()
     Err(e) => { let _ = host_shim::write_stderr_line(e); host_shim::stop(); return 1 }
@@ -32,6 +33,9 @@ fn run_codebuddy_worker_pool_smoke(executable : String, root : String) -> Int {
   let mut a_ready = false
   let mut b_ready = false
   let mut a_durable = false
+  let mut a_confirmed = false
+  let mut draining = false
+  let mut close_started = false
   if pool.release("chat:pool-a") || pool.start("chat:pool-a", executable, root, "pool-a", runner, sep).is_ok() {
     failure = "session ownership was released before worker exit"
   }
@@ -65,7 +69,12 @@ fn run_codebuddy_worker_pool_smoke(executable : String, root : String) -> Int {
               if a_ready { failure = "duplicate worker ready"; continue }
               a_ready = true
               match pool.enqueue(key, codebuddy_journal_encode(staged, js_json::num_text)) {
-                Ok(_) => if pool.close_when_idle(key).is_ok() { failure = "worker closed before its journal commit" }
+                Ok(_) => {
+                  if pool.close_when_idle(key).is_ok() { failure = "worker closed before its journal commit" }
+                  pool.begin_handover()
+                  if !(pool.poll_handover(fn(sk) { if sk == "chat:pool-a" { Some(saved) } else { None } }) is Ok(false)) { failure = "handover did not wait for the in-flight commit" }
+                  pool.abandon_handover()
+                }
                 Err(e) => failure = e
               }
             } else {
@@ -80,13 +89,20 @@ fn run_codebuddy_worker_pool_smoke(executable : String, root : String) -> Int {
             } else {
               a_durable = true
               if pool.can_handover(key, saved) { failure = "handover before worker exit" }
-              match pool.close_when_idle(key) { Ok(_) => (), Err(e) => failure = e }
+            }
+          }
+          CodebuddyWorkerProcessEvent::Confirmed(revision, offset) => {
+            if which != 0 || !draining || revision != 1L || offset != 12L || a_confirmed {
+              failure = "worker confirmed the wrong delivery"
+            } else {
+              a_confirmed = true
             }
           }
           CodebuddyWorkerProcessEvent::Exited(clean) => {
             if !clean && failure.length() == 0 { failure = "worker exited uncleanly" }
             if which == 0 {
-              if clean && (!a_ready || !a_durable || !pool.can_handover(key, saved)) { failure = "worker handover barrier failed" }
+              let progress = pool.poll_handover(fn(sk) { if sk == "chat:pool-a" { Some(saved) } else { None } })
+              if clean && (!a_ready || !a_durable || !a_confirmed || !close_started || !(progress is Ok(true)) || !pool.can_handover(key, saved)) { failure = "worker handover barrier failed" }
               a_done = true
             } else {
               if clean && !b_ready { failure = "second worker exited before ready" }
@@ -102,11 +118,64 @@ fn run_codebuddy_worker_pool_smoke(executable : String, root : String) -> Int {
         }
       }
     }
+    if a_durable && b_done && !draining && failure.length() == 0 {
+      pool.begin_handover()
+      draining = true
+      if pool.start("chat:new", executable, root, "pool-new", runner, sep).is_ok() || pool.enqueue("chat:pool-a", "{}").is_ok() {
+        failure = "handover accepted new worker input"
+      }
+      match pool.poll_handover(fn(_) { Some(saved) }) {
+        Ok(false) => ()
+        _ => failure = "handover did not wait for pending delivery confirmation"
+      }
+      match pool.confirm_delivery("chat:pool-a", 1L) { Ok(_) => (), Err(e) => failure = e }
+    }
+    if draining && a_confirmed && !close_started && failure.length() == 0 {
+      close_started = true
+      let wrong = CodebuddyJournal::{ ..saved, revision: 2L }
+      if pool.poll_handover(fn(_) { Some(wrong) }).is_ok() { failure = "handover accepted the wrong checkpoint" }
+      match pool.poll_handover(fn(sk) { if sk == "chat:pool-a" { Some(saved) } else { None } }) {
+        Ok(false) => ()
+        _ => failure = "handover did not wait for worker exit"
+      }
+    }
   }
   if !a_done || !b_done {
     pool.abort("chat:pool-a")
     pool.abort("chat:pool-b")
     failure = "worker pool exit timed out"
+  }
+  if failure.length() == 0 {
+    pool.abandon_handover()
+    match pool.start("chat:pool-c", executable, root, "pool-c", runner, sep) {
+      Err(e) => failure = e
+      Ok(_) => {
+        pool.abort_all()
+        if pool.all_reaped() || pool.release("chat:pool-c") { failure = "shutdown released an unreaped worker" }
+        let mut exit_seen = false
+        let stop_deadline = host_shim::now_ms() + 10000L
+        while !pool.all_reaped() && host_shim::now_ms() < stop_deadline {
+          let remaining = stop_deadline - host_shim::now_ms()
+          match host_shim::wait(if remaining > 0L { remaining } else { 0L }) {
+            Some(host_shim::HostEvent::Sys(id, raw)) => match station_sys::decode_sys_event(raw) {
+              Some(event) => { let _ = manager.handle_codebuddy_worker_sys_event(id, event) }
+              None => ()
+            }
+            _ => ()
+          }
+          while true {
+            match pool.take_event("chat:pool-c") {
+              Some(CodebuddyWorkerProcessEvent::Exited(false)) => exit_seen = true
+              Some(_) => ()
+              None => break
+            }
+          }
+        }
+        if !pool.all_reaped() || !exit_seen { failure = "shutdown did not reap the aborted worker" }
+        pool.abandon_handover()
+        if !pool.release("chat:pool-c") { failure = "aborted worker ownership was not released" }
+      }
+    }
   }
   host_shim::stop()
   if failure.length() > 0 { let _ = host_shim::write_stderr_line("worker pool smoke: " + failure); return 1 }

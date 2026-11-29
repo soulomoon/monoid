@@ -53,10 +53,12 @@ pub struct CodebuddyWorkerPool {
   by_session : Map[String, CodebuddyOwnedWorker]
   by_event : Map[Int64, String]
   mut next_event : Int64
+  mut quiescing : Bool
+  mut handover_ready : Bool
 }
 
 pub fn CodebuddyWorkerPool::new() -> CodebuddyWorkerPool {
-  CodebuddyWorkerPool::{ by_session: Map::new(), by_event: Map::new(), next_event: CODEBUDDY_WORKER_EV_BASE }
+  CodebuddyWorkerPool::{ by_session: Map::new(), by_event: Map::new(), next_event: CODEBUDDY_WORKER_EV_BASE, quiescing: false, handover_ready: false }
 }
 
 /// The caller must establish session ownership and a verified runner identity.
@@ -70,6 +72,7 @@ pub fn CodebuddyWorkerPool::start(
   runner_instance : String,
   sep : String,
 ) -> Result[Unit, String] {
+  if self.quiescing { return Err("CodeBuddy workers are handing over") }
   if !codebuddy_input_session_valid(session_key) { return Err("invalid CodeBuddy session key") }
   if self.by_session.contains(session_key) { return Err("CodeBuddy worker already owns the session") }
   if self.by_session.keys().length() >= CODEBUDDY_WORKER_MAX { return Err("too many CodeBuddy workers") }
@@ -106,6 +109,7 @@ pub fn CodebuddyWorkerPool::take_event(self : CodebuddyWorkerPool, session_key :
 }
 
 pub fn CodebuddyWorkerPool::enqueue(self : CodebuddyWorkerPool, session_key : String, encoded : String) -> Result[Unit, String] {
+  if self.quiescing { return Err("CodeBuddy workers are handing over") }
   let entry = match self.by_session.get(session_key) { Some(value) => value, None => return Err("CodeBuddy worker is missing") }
   if entry.inbox.overflowed || entry.inbox.events.length() > 0 { return Err("CodeBuddy worker events must be consumed first") }
   entry.worker.enqueue(encoded)
@@ -127,6 +131,75 @@ pub fn CodebuddyWorkerPool::abort(self : CodebuddyWorkerPool, session_key : Stri
   match self.by_session.get(session_key) { Some(entry) => entry.worker.abort(), None => () }
 }
 
+/// The caller first freezes runner reads and stages all work already taken in.
+/// Outstanding commits and confirmations continue through normal event routing.
+pub fn CodebuddyWorkerPool::begin_handover(self : CodebuddyWorkerPool) -> Unit {
+  if self.quiescing { return }
+  self.quiescing = true
+  self.handover_ready = false
+}
+
+/// Progress a handover without blocking the daemon. Every worker needs the
+/// exact last journal; its output EOF and OS exit both arrive asynchronously.
+pub fn CodebuddyWorkerPool::poll_handover(
+  self : CodebuddyWorkerPool,
+  journal_for : (String) -> Option[CodebuddyJournal],
+) -> Result[Bool, String] {
+  if !self.quiescing { return Err("CodeBuddy handover has not started") }
+  let keys = self.by_session.keys()
+  let mut waiting = false
+  for i in 0..<keys.length() {
+    let key = keys[i]
+    let entry = match self.by_session.get(key) { Some(value) => value, None => continue }
+    if entry.inbox.overflowed || entry.worker.failed { return Err("CodeBuddy worker failed during handover") }
+    if entry.inbox.events.length() > 0 || !entry.worker.control.is_idle() {
+      waiting = true
+      continue
+    }
+    let journal = match journal_for(key) {
+      Some(value) => value
+      None => { waiting = true; continue }
+    }
+    if !entry.worker.control.can_handover(journal) { return Err("CodeBuddy handover checkpoint does not match the worker") }
+    if entry.worker.exited {
+      if !entry.worker.can_handover(journal) { return Err("CodeBuddy worker did not exit cleanly") }
+    } else if entry.worker.closing {
+      waiting = true
+    } else {
+      match entry.worker.close_when_idle() { Ok(_) => waiting = true, Err(e) => return Err(e) }
+    }
+  }
+  self.handover_ready = !waiting
+  Ok(!waiting)
+}
+
+/// On a failed handover the caller must recover any closed worker before
+/// resuming its producer; this only reopens the pool to that recovery.
+pub fn CodebuddyWorkerPool::abandon_handover(self : CodebuddyWorkerPool) -> Unit {
+  self.quiescing = false
+  self.handover_ready = false
+}
+
+/// Full shutdown is an abort, not a successful handover. Keep routing events
+/// until every child has reported both EOF and exit.
+pub fn CodebuddyWorkerPool::abort_all(self : CodebuddyWorkerPool) -> Unit {
+  self.quiescing = true
+  self.handover_ready = false
+  let keys = self.by_session.keys()
+  for i in 0..<keys.length() { self.abort(keys[i]) }
+}
+
+pub fn CodebuddyWorkerPool::all_reaped(self : CodebuddyWorkerPool) -> Bool {
+  let keys = self.by_session.keys()
+  for i in 0..<keys.length() {
+    match self.by_session.get(keys[i]) {
+      Some(entry) => if !entry.worker.exited || entry.inbox.events.length() > 0 { return false }
+      None => ()
+    }
+  }
+  true
+}
+
 pub fn CodebuddyWorkerPool::can_handover(self : CodebuddyWorkerPool, session_key : String, journal : CodebuddyJournal) -> Bool {
   match self.by_session.get(session_key) {
     Some(entry) => !entry.inbox.overflowed && entry.inbox.events.length() == 0 && entry.worker.can_handover(journal)
@@ -138,7 +211,7 @@ pub fn CodebuddyWorkerPool::can_handover(self : CodebuddyWorkerPool, session_key
 /// child has both exited and closed stdout. The caller decides how to recover.
 pub fn CodebuddyWorkerPool::release(self : CodebuddyWorkerPool, session_key : String) -> Bool {
   let entry = match self.by_session.get(session_key) { Some(value) => value, None => return false }
-  if !entry.worker.exited || entry.inbox.events.length() > 0 { return false }
+  if !entry.worker.exited || entry.inbox.events.length() > 0 || (self.quiescing && !self.handover_ready) { return false }
   self.by_event.remove(entry.event_id)
   self.by_session.remove(session_key)
   true
