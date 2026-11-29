@@ -98,9 +98,11 @@ def main() -> None:
         db_path = root / "receipts.db"
         with sqlite3.connect(db_path) as db:
             db.executescript("""
-                CREATE TABLE sessions (key TEXT PRIMARY KEY);
-                INSERT INTO sessions VALUES ('chat:smoke');
-                INSERT INTO sessions VALUES ('chat:other');
+                CREATE TABLE sessions (key TEXT PRIMARY KEY, runtime TEXT, profile TEXT, archived_at INTEGER, runtime_session_id TEXT);
+                INSERT INTO sessions VALUES ('chat:smoke', 'codebuddy', 'smoke-profile', NULL, 'smoke-session');
+                INSERT INTO sessions VALUES ('chat:other', 'codebuddy', 'other-profile', NULL, 'other-session');
+                CREATE TABLE runtime_sessions (session_key TEXT, id TEXT, runtime TEXT, profile TEXT, PRIMARY KEY (session_key, id));
+                INSERT INTO runtime_sessions VALUES ('chat:smoke', 'smoke-session', 'codebuddy', 'smoke-profile');
                 CREATE TABLE deliveries (thread INTEGER, n INTEGER, session TEXT, delivered_at INTEGER, PRIMARY KEY (thread, n, session));
                 CREATE TABLE letter_deliveries (thread INTEGER, n INTEGER, session TEXT, delivered_at INTEGER, PRIMARY KEY (thread, n, session));
                 INSERT INTO deliveries VALUES (701, 101, 'chat:smoke', NULL);
@@ -179,6 +181,19 @@ def main() -> None:
 
             first = controller()
             assert request(first, {"op": "carried_status"}) == {"op": "none"}
+            for change, restore in [
+                ("UPDATE sessions SET profile = 'other-profile' WHERE key = 'chat:smoke'", "UPDATE sessions SET profile = 'smoke-profile' WHERE key = 'chat:smoke'"),
+                ("UPDATE sessions SET runtime = 'claude' WHERE key = 'chat:smoke'", "UPDATE sessions SET runtime = 'codebuddy' WHERE key = 'chat:smoke'"),
+                ("UPDATE sessions SET archived_at = 1 WHERE key = 'chat:smoke'", "UPDATE sessions SET archived_at = NULL WHERE key = 'chat:smoke'"),
+                ("UPDATE sessions SET runtime_session_id = 'other-session' WHERE key = 'chat:smoke'", "UPDATE sessions SET runtime_session_id = 'smoke-session' WHERE key = 'chat:smoke'"),
+                ("UPDATE runtime_sessions SET runtime = 'claude' WHERE session_key = 'chat:smoke'", "UPDATE runtime_sessions SET runtime = 'codebuddy' WHERE session_key = 'chat:smoke'"),
+            ]:
+                with sqlite3.connect(db_path) as db:
+                    db.execute(change)
+                first.send({"op": "preflight"})
+                assert first.recv()["op"] == "error"
+                with sqlite3.connect(db_path) as db:
+                    db.execute(restore)
             with sqlite3.connect(db_path) as db:
                 db.execute("UPDATE letter_deliveries SET session = 'chat:other'")
             first.send({"op": "preflight"})
@@ -199,6 +214,14 @@ def main() -> None:
             result = conn.until("writeResult")
             assert result == {"op": "writeResult", "seq": "1", "ok": True}
             assert request(first, {"op": "line", "generation": "1", "line": compact(result)}) == {"op": "apply", "revision": "1"}
+            with sqlite3.connect(db_path) as db:
+                db.execute("UPDATE runtime_sessions SET profile = 'other-profile' WHERE session_key = 'chat:smoke'")
+            first.send({"op": "apply", "generation": "1", "revision": "1"})
+            assert first.recv()["op"] == "error"
+            with sqlite3.connect(db_path) as db:
+                assert db.execute("SELECT delivered_at FROM deliveries").fetchall() == [(None,)]
+                assert db.execute("SELECT delivered_at FROM letter_deliveries").fetchall() == [(None,)]
+                db.execute("UPDATE runtime_sessions SET profile = 'smoke-profile' WHERE session_key = 'chat:smoke'")
             with sqlite3.connect(db_path) as db:
                 db.execute("CREATE TRIGGER reject_letter BEFORE UPDATE ON letter_deliveries BEGIN SELECT RAISE(ABORT, 'injected failure'); END")
             first.send({"op": "apply", "generation": "1", "revision": "1"})
