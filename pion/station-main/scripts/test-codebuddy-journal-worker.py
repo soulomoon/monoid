@@ -73,6 +73,20 @@ def main() -> None:
         assert refused.returncode != 0 and "runner instance" in frames(refused)[0]["message"]
         assert transcript.read_bytes() == b"headAB" and checkpoint.read_bytes() == original_checkpoint
 
+        malformed_dir = root / "duplicate-checkpoint"
+        subprocess.run([str(binary), "--smoke-codebuddy-journal", str(malformed_dir), "seed"],
+                       text=True, capture_output=True, timeout=30, check=True)
+        malformed_transcript = malformed_dir / f"{session}.jsonl"
+        malformed_checkpoint = malformed_dir / f".{session}.sf-journal"
+        before = malformed_checkpoint.read_text()
+        ambiguous = before.replace('"pending":{', '"pending":null,"pending":{', 1)
+        assert ambiguous != before
+        malformed_checkpoint.write_text(ambiguous)
+        refused = worker(malformed_dir)
+        assert refused.returncode != 0 and frames(refused)[0]["op"] == "error"
+        assert malformed_transcript.read_bytes() == b"headAB"
+        assert malformed_checkpoint.read_text() == ambiguous
+
         invalid_dir = root / "invalid-runner"
         invalid_dir.mkdir()
         refused = worker(invalid_dir, runner="not-an-instance")
