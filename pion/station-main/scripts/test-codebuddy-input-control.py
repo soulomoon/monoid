@@ -99,9 +99,11 @@ def main() -> None:
         db_path = root / "receipts.db"
         with sqlite3.connect(db_path) as db:
             db.executescript("""
-                CREATE TABLE sessions (key TEXT PRIMARY KEY, runtime TEXT, profile TEXT, archived_at INTEGER, runtime_session_id TEXT);
-                INSERT INTO sessions VALUES ('chat:smoke', 'codebuddy', 'smoke-profile', NULL, 'smoke-session');
-                INSERT INTO sessions VALUES ('chat:other', 'codebuddy', 'other-profile', NULL, 'other-session');
+                CREATE TABLE sessions (key TEXT PRIMARY KEY, runtime TEXT, profile TEXT, archived_at INTEGER, runtime_session_id TEXT, running INTEGER, last_active_at INTEGER);
+                INSERT INTO sessions VALUES ('chat:smoke', 'codebuddy', 'smoke-profile', NULL, 'smoke-session', 1, NULL);
+                INSERT INTO sessions VALUES ('chat:other', 'codebuddy', 'other-profile', NULL, 'other-session', 1, NULL);
+                CREATE TABLE turns (id TEXT PRIMARY KEY, session_key TEXT, ended_at INTEGER, outcome TEXT, detail TEXT, declared TEXT, need TEXT, wait_seconds INTEGER, wait_for TEXT, wait_watch INTEGER);
+                INSERT INTO turns (id, session_key) VALUES ('turn-1', 'chat:smoke');
                 CREATE TABLE runtime_sessions (session_key TEXT, id TEXT, runtime TEXT, profile TEXT, PRIMARY KEY (session_key, id));
                 INSERT INTO runtime_sessions VALUES ('chat:smoke', 'smoke-session', 'codebuddy', 'smoke-profile');
                 CREATE TABLE deliveries (thread INTEGER, n INTEGER, session TEXT, delivered_at INTEGER, PRIMARY KEY (thread, n, session));
@@ -109,6 +111,7 @@ def main() -> None:
                 CREATE TABLE codebuddy_prompt_events (session_key TEXT PRIMARY KEY REFERENCES sessions(key) ON DELETE CASCADE, runner_instance TEXT NOT NULL, revision TEXT NOT NULL, digest TEXT NOT NULL, at_ms TEXT NOT NULL);
                 CREATE TABLE codebuddy_prompt_checkpoints (session_key TEXT PRIMARY KEY REFERENCES sessions(key) ON DELETE CASCADE, digest TEXT NOT NULL);
                 CREATE TABLE codebuddy_live_snapshots (session_key TEXT PRIMARY KEY REFERENCES sessions(key) ON DELETE CASCADE, runner_instance TEXT NOT NULL, revision TEXT NOT NULL, receipt_digest TEXT NOT NULL, snapshot_digest TEXT NOT NULL, journal TEXT NOT NULL, snapshot TEXT NOT NULL, messages TEXT NOT NULL);
+                CREATE TABLE codebuddy_terminal_receipts (session_key TEXT PRIMARY KEY REFERENCES sessions(key) ON DELETE CASCADE, runner_instance TEXT NOT NULL, revision TEXT NOT NULL, receipt_digest TEXT NOT NULL, snapshot_digest TEXT NOT NULL, result TEXT NOT NULL, digest TEXT NOT NULL);
                 INSERT INTO deliveries VALUES (701, 101, 'chat:smoke', NULL);
                 INSERT INTO letter_deliveries VALUES (702, 102, 'chat:smoke', NULL);
             """)
@@ -591,6 +594,57 @@ def main() -> None:
                 if value.get("op") not in ("attached", "out"):
                     raise RuntimeError(f"unexpected runner reply: {value}")
             assert Path(info["out"]).read_bytes() == base64.b64encode(frame) + b"\n" + base64.b64encode(response) + b"\n" + expected_barrier
+
+            confirmed_rpc = worker()[0]["journal"]
+            assert request(third, {"op": "publish_view", "journal": confirmed_rpc, "recovering": True})["line"] == "published"
+            answer = compact({"jsonrpc": "2.0", "id": "prompt:1", "result": {"stopReason": "end_turn"}})
+            pending_end = json.loads(request(third, {"op": "terminal_prepare", "line": answer})["line"])
+            assert worker(pending_end)[-1]["op"] == "committed"
+            terminal = worker()[0]["journal"]
+            third.send({"op": "terminal_commit", "journal": terminal})
+            assert third.recv()["op"] == "error"  # undeclared turns still need a follow-up
+            assert request(third, {"op": "terminal_declare"}) == {"op": "none"}
+            triggers = [
+                "CREATE TRIGGER terminal_fault BEFORE UPDATE ON turns BEGIN SELECT RAISE(IGNORE); END",
+                "CREATE TRIGGER terminal_fault AFTER UPDATE OF ended_at ON turns BEGIN UPDATE turns SET declared = 'all_done' WHERE id = NEW.id; END",
+                "CREATE TRIGGER terminal_fault AFTER UPDATE OF ended_at ON turns BEGIN INSERT INTO turns (id, session_key) VALUES ('other-turn', NEW.session_key); END",
+                "CREATE TRIGGER terminal_fault BEFORE UPDATE ON sessions BEGIN SELECT RAISE(IGNORE); END",
+                "CREATE TRIGGER terminal_fault AFTER UPDATE OF running ON sessions BEGIN UPDATE sessions SET profile = 'other' WHERE key = NEW.key; END",
+                "CREATE TRIGGER terminal_fault BEFORE UPDATE ON codebuddy_live_snapshots BEGIN SELECT RAISE(IGNORE); END",
+                "CREATE TRIGGER terminal_fault BEFORE INSERT ON codebuddy_terminal_receipts BEGIN SELECT RAISE(IGNORE); END",
+                "CREATE TRIGGER terminal_fault AFTER INSERT ON codebuddy_terminal_receipts BEGIN UPDATE codebuddy_terminal_receipts SET result = '{}' WHERE session_key = NEW.session_key; END",
+                "CREATE TRIGGER terminal_fault BEFORE UPDATE ON codebuddy_delivery_receipts BEGIN SELECT RAISE(IGNORE); END",
+                "CREATE TRIGGER terminal_fault AFTER UPDATE ON codebuddy_delivery_receipts BEGIN UPDATE sessions SET profile = 'other' WHERE key = NEW.session_key; END",
+                "CREATE TRIGGER terminal_fault AFTER UPDATE ON codebuddy_delivery_receipts BEGIN UPDATE codebuddy_terminal_receipts SET digest = 'changed' WHERE session_key = NEW.session_key; END",
+            ]
+            for trigger in triggers:
+                with sqlite3.connect(db_path) as db:
+                    db.execute(trigger)
+                third.send({"op": "terminal_commit", "journal": terminal})
+                assert third.recv()["op"] == "error"
+                with sqlite3.connect(db_path) as db:
+                    assert db.execute("SELECT ended_at FROM turns WHERE id = 'turn-1'").fetchone() == (None,)
+                    assert db.execute("SELECT running FROM sessions WHERE key = 'chat:smoke'").fetchone() == (1,)
+                    assert db.execute("SELECT profile FROM sessions WHERE key = 'chat:smoke'").fetchone() == ("smoke-profile",)
+                    assert db.execute("SELECT revision FROM codebuddy_delivery_receipts").fetchone() == ("4",)
+                    assert db.execute("SELECT COUNT(*) FROM codebuddy_terminal_receipts").fetchone() == (0,)
+                    db.execute("DROP TRIGGER terminal_fault")
+            completed = json.loads(request(third, {"op": "terminal_commit", "journal": terminal})["line"])
+            assert completed["receipt"] == "applied"
+            assert completed["record"]["declared"] == "waiting" and completed["record"]["wait_seconds"] == 30
+            with sqlite3.connect(db_path) as db:
+                assert db.execute("SELECT ended_at, outcome, declared, wait_for, wait_watch FROM turns WHERE id = 'turn-1'").fetchone() == (6, "completed", "waiting", "waiting", 0)
+                assert db.execute("SELECT running, last_active_at FROM sessions WHERE key = 'chat:smoke'").fetchone() == (0, 6)
+                assert db.execute("SELECT revision FROM codebuddy_delivery_receipts").fetchone() == ("5",)
+                result = db.execute("SELECT result FROM codebuddy_terminal_receipts").fetchone()[0]
+                db.execute("UPDATE codebuddy_terminal_receipts SET result = '{}' WHERE session_key = 'chat:smoke'")
+            third.send({"op": "terminal_commit", "journal": terminal})
+            assert third.recv()["op"] == "error"
+            with sqlite3.connect(db_path) as db:
+                db.execute("UPDATE codebuddy_terminal_receipts SET result = ? WHERE session_key = 'chat:smoke'", (result,))
+            replayed_end = json.loads(request(third, {"op": "terminal_commit", "journal": terminal})["line"])
+            assert replayed_end == {**completed, "receipt": "already-applied"}
+            assert worker({"op": "confirm", "journal": terminal})[-1]["op"] == "confirmed"
         finally:
             for conn in sockets:
                 conn.close()

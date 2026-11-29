@@ -1,0 +1,118 @@
+// Validate a durable runtime end before deciding whether the station turn
+// ends or needs a tracked follow-up. This does not commit or publish it.
+import "js_json"
+import "station_sessions"
+
+struct CodebuddyTerminalPlan {
+  outcome : String
+  detail : Option[String]
+  decision : Option[station_sessions::TurnEndAction]
+  snapshot : CodebuddyLiveProjection
+  messages : Array[String]
+}
+
+/// Rebuild the terminal delivery from the previously committed checkpoint.
+/// The caller must have loaded `old` under the owned-session receipt lock.
+fn codebuddy_terminal_plan(
+  old : CodebuddyLiveStored, journal : CodebuddyJournal, fence : CodebuddyActorCheckpoint,
+  conn_id : Int, actor : station_sessions::SessionActor, has_pending_card : Bool, runner_eof : Bool,
+  format_number : (Double) -> String,
+) -> Result[CodebuddyTerminalPlan, String] {
+  if conn_id != fence.conn_id || actor.key != fence.session_key || actor.runtime != "codebuddy" ||
+  actor.generation != fence.actor_generation || !(actor.phase is station_sessions::ActorPhase::Running) ||
+  !actor.has_process || actor.archived || actor.compacting || actor.carry_recovery_hold ||
+  actor.steer_silent_due_at is Some(_) || actor.steered_during_silence.length() != 0 ||
+  old.journal.runner_instance != fence.runner || journal.runner_instance != fence.runner ||
+  old.journal.transcript != fence.transcript || journal.transcript != fence.transcript ||
+  old.journal.revision == 9223372036854775807L || journal.revision != old.journal.revision + 1L ||
+  journal.pending is Some(_) || journal.previous_runner is Some(_) {
+    return Err("CodeBuddy terminal owner changed")
+  }
+  match codebuddy_actor_open_calls(old.journal.checkpoint, fence.prompt_id) { Ok(_) => (), Err(e) => return Err(e) }
+  let delivery = match journal.delivery { Some(value) => value, None => return Err("CodeBuddy terminal delivery is missing") }
+  if delivery.kind != "output" && delivery.kind != "cut-short" { return Err("CodeBuddy terminal delivery is invalid") }
+  let body = match codebuddy_json_parse_unique(delivery.body) { Ok(value) => value, Err(e) => return Err(e) }
+  let at = match codebuddy_journal_nonnegative(body.get("time")) { Some(value) => value, None => return Err("CodeBuddy terminal time is invalid") }
+  let original_events = match body.get("events") { Some(js_json::JValue::Arr(value)) => value, _ => return Err("CodeBuddy terminal events are missing") }
+  let gate = match CodebuddyOutputGate::new(fence.transcript, fence.session_id, fence.runner, old.journal.checkpoint,
+    old.journal.revision, old.journal.runner_offset, old.journal.transcript_size) { Ok(value) => value, Err(e) => return Err(e) }
+  let queued : Array[String] = []
+  let enqueue = fn(raw : String) -> Result[Unit, String] { queued.push(raw); Ok(()) }
+  let mut outcome : js_json::JValue = js_json::JValue::Null
+  if delivery.kind == "output" {
+    let line = match codebuddy_journal_string(body.get("line")) { Some(value) => value, None => return Err("CodeBuddy terminal answer is missing") }
+    let answer = match codebuddy_json_parse_unique(line) { Ok(value) => value, Err(e) => return Err(e) }
+    if codebuddy_journal_string(answer.get("id")) != Some(fence.prompt_id) || answer.get("method") is Some(_) {
+      return Err("CodeBuddy terminal answer belongs to another prompt")
+    }
+    let bytes = line.to_bytes()
+    let delta = journal.runner_offset - old.journal.runner_offset
+    if delta == bytes.length().to_int64() + 1L {
+      match gate.line(old.journal.runner_offset, bytes, at, format_number, enqueue) { Ok(_) => (), Err(e) => return Err(e) }
+    } else if delta == bytes.length().to_int64() && runner_eof {
+      match gate.final_line(old.journal.runner_offset, bytes, at, format_number, enqueue) { Ok(_) => (), Err(e) => return Err(e) }
+    } else { return Err("CodeBuddy terminal offset changed") }
+    let mut answered : Option[js_json::JValue] = None
+    let mut ended : Option[js_json::JValue] = None
+    for i in 0..<original_events.length() {
+      let item = original_events[i]
+      match codebuddy_journal_string(item.get("type")) {
+        Some("answered") => { if answered is Some(_) { return Err("duplicate CodeBuddy answer") }; answered = Some(item) }
+        Some("turnEnded") => { if ended is Some(_) { return Err("duplicate CodeBuddy terminal event") }; ended = Some(item) }
+        Some("live") => ()
+        _ => return Err("CodeBuddy terminal event requires another receiver")
+      }
+    }
+    let answered_item = match answered { Some(value) => value, None => return Err("CodeBuddy answer event is missing") }
+    if codebuddy_journal_string(answered_item.get("id")) != Some(fence.prompt_id) { return Err("CodeBuddy answer owner changed") }
+    let got_answer = match answered_item.get("answer") { Some(value) => value, None => return Err("CodeBuddy answer is missing") }
+    if js_json::stringify_with_num(got_answer, format_number) != js_json::stringify_with_num(answer, format_number) {
+      return Err("CodeBuddy answer changed")
+    }
+    let answered_outcome = match answered_item.get("outcome") { Some(value) => value, None => return Err("CodeBuddy answer outcome is missing") }
+    let ended_item = match ended { Some(value) => value, None => return Err("CodeBuddy terminal event is missing") }
+    outcome = match ended_item.get("outcome") { Some(value) => value, None => return Err("CodeBuddy terminal outcome is missing") }
+    if js_json::stringify_with_num(answered_outcome, format_number) != js_json::stringify_with_num(outcome, format_number) {
+      return Err("CodeBuddy terminal outcomes conflict")
+    }
+  } else {
+    if !runner_eof || journal.runner_offset != old.journal.runner_offset { return Err("CodeBuddy exit is not confirmed") }
+    outcome = match body.get("outcome") { Some(value) => value, None => return Err("CodeBuddy exit outcome is missing") }
+    let kind = match codebuddy_journal_string(outcome.get("kind")) { Some(value) => value, None => return Err("CodeBuddy exit outcome is invalid") }
+    let detail = match outcome.get("message") { Some(js_json::JValue::Str(units)) => codebuddy_actor_text(units), Some(js_json::JValue::Null) => None, _ => return Err("CodeBuddy exit message is invalid") }
+    if kind == "failed" && detail is None { return Err("CodeBuddy exit message cannot be represented") }
+    match gate.cut_short(kind, detail, at, format_number, enqueue) { Ok(_) => (), Err(e) => return Err(e) }
+  }
+  if queued.length() != 1 { return Err("CodeBuddy terminal delivery was not reconstructed") }
+  let reconstructed = match codebuddy_journal_decode(queued[0], fence.transcript, fence.session_id) { Ok(value) => value, Err(e) => return Err(e) }
+  let durable = CodebuddyJournal::{ ..reconstructed, pending: None }
+  if codebuddy_journal_encode(durable, format_number) != codebuddy_journal_encode(journal, format_number) {
+    return Err("CodeBuddy terminal checkpoint or events changed")
+  }
+  let kind = match codebuddy_journal_string(outcome.get("kind")) {
+    Some(value) if value == "completed" || value == "aborted" || value == "failed" => value
+    _ => return Err("CodeBuddy terminal outcome is invalid")
+  }
+  let detail = if kind == "failed" {
+    let message = match outcome.get("message") { Some(js_json::JValue::Str(units)) => codebuddy_actor_text(units), _ => None }
+    let text = match message { Some(value) => value, None => return Err("CodeBuddy failure cannot be represented") }
+    let reason = match codebuddy_journal_string(outcome.get("reason")) { Some(value) => value, None => "other" }
+    Some(reason + ": " + text)
+  } else { None }
+  let projected_events : Array[js_json::JValue] = []
+  for i in 0..<original_events.length() { projected_events.push(original_events[i]) }
+  if delivery.kind == "cut-short" { projected_events.push(codebuddy_jobj([("type", codebuddy_jstr("turnEnded")), ("outcome", outcome)])) }
+  let projected = match old.state.stage(js_json::stringify_with_num(js_json::JValue::Arr(projected_events), format_number), journal.checkpoint, at, format_number) {
+    Ok(value) => value, Err(e) => return Err(e)
+  }
+  let expected_deferred = if delivery.kind == "output" { 2 } else { 1 }
+  if projected.deferred.length() != expected_deferred || projected.next.phase is Some(_) || projected.next.steps.length() != 0 {
+    return Err("CodeBuddy terminal effects need another receiver")
+  }
+  let decision = if kind == "completed" {
+    Some(station_sessions::evaluate_turn_end_with_limit(actor.declared, actor.posted_in_turn, actor.posted_after_terminal,
+      has_pending_card, actor.reprompt_count, actor.max_nudges))
+  } else { None }
+  projected.messages.push("{\"type\":\"clear\"}")
+  Ok(CodebuddyTerminalPlan::{ outcome: kind, detail: detail, decision: decision, snapshot: projected.next, messages: projected.messages })
+}

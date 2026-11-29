@@ -1,0 +1,184 @@
+// Commit an explicitly declared completed turn with its terminal receipt.
+// Reprompts, failures, and actor/publication recovery remain held separately.
+import "base_codec"
+import "crypto"
+import "js_json"
+import "sql_db"
+import "station_drivers"
+import "station_sessions"
+
+struct CodebuddyTerminalCommit {
+  receipt : CodebuddyReceiptResult
+  record : base_codec::Json
+  stored : CodebuddyLiveStored
+}
+
+fn codebuddy_terminal_table(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+  t.exec("CREATE TABLE IF NOT EXISTS codebuddy_terminal_receipts (session_key TEXT PRIMARY KEY REFERENCES sessions(key) ON DELETE CASCADE, runner_instance TEXT NOT NULL, revision TEXT NOT NULL, receipt_digest TEXT NOT NULL, snapshot_digest TEXT NOT NULL, result TEXT NOT NULL, digest TEXT NOT NULL)")
+}
+
+fn codebuddy_terminal_digest(key : String, runner : String, revision : Int64, receipt : String, snapshot : String, result : String) -> String {
+  let value = base_codec::json_obj([
+    ("version", base_codec::json_str("codebuddy-terminal-v1")), ("key", base_codec::json_str(key)),
+    ("runner", base_codec::json_str(runner)), ("revision", base_codec::json_str(revision.to_string())),
+    ("receipt", base_codec::json_str(receipt)), ("snapshot", base_codec::json_str(snapshot)), ("result", base_codec::json_str(result)),
+  ])
+  crypto::sha256_hex(base_codec::json_stringify(value).to_bytes())
+}
+
+fn codebuddy_terminal_field(record : base_codec::Json, key : String) -> base_codec::Json {
+  match base_codec::json_get(record, key) { Some(value) => value, None => base_codec::json_null() }
+}
+
+fn codebuddy_terminal_db_matches(t : sql_db::Db, key : String, turn : String, record : base_codec::Json) -> Result[Bool, sql_db::SqlError] {
+  let row = match t.first(
+    "SELECT id FROM turns WHERE id = ?1 AND session_key = ?2 AND ended_at = ?3 AND outcome = 'completed' AND detail IS NULL AND declared IS ?4 AND need IS ?5 AND wait_seconds IS ?6 AND wait_for IS ?7 AND wait_watch IS ?8 LIMIT 1",
+    [base_codec::json_str(turn), base_codec::json_str(key), codebuddy_terminal_field(record, "at"), codebuddy_terminal_field(record, "declared"),
+      codebuddy_terminal_field(record, "need"), codebuddy_terminal_field(record, "wait_seconds"), codebuddy_terminal_field(record, "wait_for"), codebuddy_terminal_field(record, "wait_watch")],
+  ) { Ok(value) => value, Err(e) => return Err(e) }
+  if row is None { return Ok(false) }
+  match t.first("SELECT id FROM turns WHERE session_key = ?1 AND ended_at IS NULL LIMIT 1", [base_codec::json_str(key)]) {
+    Ok(None) => (), Ok(Some(_)) => return Ok(false), Err(e) => return Err(e)
+  }
+  match t.first("SELECT key FROM sessions WHERE key = ?1 AND running = 0 AND last_active_at = ?2 LIMIT 1",
+    [base_codec::json_str(key), codebuddy_terminal_field(record, "at")]) {
+    Ok(Some(_)) => Ok(true), Ok(None) => Ok(false), Err(e) => Err(e)
+  }
+}
+
+fn codebuddy_terminal_read(
+  t : sql_db::Db, key : String, runner : String, journal : CodebuddyJournal,
+  receipt : String, stored : CodebuddyLiveStored, turn : String,
+) -> Result[base_codec::Json, sql_db::SqlError] {
+  let row = match t.first("SELECT runner_instance, revision, receipt_digest, snapshot_digest, result, digest FROM codebuddy_terminal_receipts WHERE session_key = ?1 LIMIT 1", [base_codec::json_str(key)]) {
+    Ok(Some(value)) => value, Ok(None) => return Err(codebuddy_receipt_error("CodeBuddy terminal receipt is missing")), Err(e) => return Err(e)
+  }
+  let raw = match (row.get("runner_instance"), row.get("revision"), row.get("receipt_digest"), row.get("snapshot_digest"), row.get("result"), row.get("digest")) {
+    (Some(base_codec::Json::Str(a)), Some(base_codec::Json::Str(b)), Some(base_codec::Json::Str(c)), Some(base_codec::Json::Str(d)), Some(base_codec::Json::Str(e)), Some(base_codec::Json::Str(f))) => {
+      if a != runner || b != journal.revision.to_string() || c != receipt || d != stored.snapshot_digest ||
+      f != codebuddy_terminal_digest(key, runner, journal.revision, receipt, d, e) {
+        return Err(codebuddy_receipt_error("CodeBuddy terminal receipt changed"))
+      }
+      e
+    }
+    _ => return Err(codebuddy_receipt_error("invalid CodeBuddy terminal receipt"))
+  }
+  let record = match base_codec::json_parse(raw) {
+    base_codec::JsonParseResult::Ok(base_codec::Json::Obj(fields)) if fields.length() == 8 => base_codec::Json::Obj(fields)
+    _ => return Err(codebuddy_receipt_error("invalid CodeBuddy terminal record"))
+  }
+  if base_codec::json_stringify(record) != raw || !base_codec::json_eq(codebuddy_terminal_field(record, "version"), base_codec::json_str("1")) ||
+  !base_codec::json_eq(codebuddy_terminal_field(record, "turn"), base_codec::json_str(turn)) {
+    return Err(codebuddy_receipt_error("CodeBuddy terminal record changed"))
+  }
+  for field in ["version", "turn", "at", "declared", "need", "wait_seconds", "wait_for", "wait_watch"] {
+    if base_codec::json_get(record, field) is None { return Err(codebuddy_receipt_error("CodeBuddy terminal field is missing")) }
+  }
+  match (codebuddy_terminal_field(record, "declared"), codebuddy_terminal_field(record, "need"), codebuddy_terminal_field(record, "wait_seconds"), codebuddy_terminal_field(record, "wait_for"), codebuddy_terminal_field(record, "wait_watch")) {
+    (base_codec::Json::Str("all_done"), base_codec::Json::Null, base_codec::Json::Null, base_codec::Json::Null, base_codec::Json::Null) => ()
+    (base_codec::Json::Str("need_human"), base_codec::Json::Str(_), base_codec::Json::Null, base_codec::Json::Null, base_codec::Json::Null) => ()
+    (base_codec::Json::Str("waiting"), base_codec::Json::Null, base_codec::Json::Num(_, _), base_codec::Json::Str(_), base_codec::Json::Num(watch, _)) if watch == 0.0 || watch == 1.0 => ()
+    _ => return Err(codebuddy_receipt_error("invalid CodeBuddy terminal state"))
+  }
+  match (journal.checkpoint.turn.get("busy"), journal.checkpoint.turn.get("owner"), journal.checkpoint.turn.get("steering")) {
+    (Some(js_json::JValue::Bool(false)), Some(js_json::JValue::Null), Some(js_json::JValue::Arr(items))) if items.length() == 0 => ()
+    _ => return Err(codebuddy_receipt_error("CodeBuddy terminal checkpoint is still active"))
+  }
+  if stored.state.phase is Some(_) || stored.state.steps.length() != 0 { return Err(codebuddy_receipt_error("CodeBuddy terminal snapshot is still active")) }
+  let delivery = match journal.delivery { Some(value) => value, None => return Err(codebuddy_receipt_error("CodeBuddy terminal delivery is missing")) }
+  let body = match codebuddy_json_parse_unique(delivery.body) { Ok(value) => value, Err(e) => return Err(codebuddy_receipt_error(e)) }
+  let at = match codebuddy_journal_nonnegative(body.get("time")) { Some(value) => value, None => return Err(codebuddy_receipt_error("invalid CodeBuddy terminal time")) }
+  if !base_codec::json_eq(codebuddy_terminal_field(record, "at"), sql_db::int64_to_json(at)) { return Err(codebuddy_receipt_error("CodeBuddy terminal time changed")) }
+  match codebuddy_terminal_db_matches(t, key, turn, record) {
+    Ok(true) => Ok(record), Ok(false) => Err(codebuddy_receipt_error("CodeBuddy terminal effects changed")), Err(e) => Err(e)
+  }
+}
+
+/// This first terminal path handles only a completed, explicitly declared
+/// turn. The caller keeps the worker delivery until publication is recovered.
+fn codebuddy_commit_declared_terminal_in_tx(
+  t : sql_db::Db, key : String, profile : String, turn : String, journal : CodebuddyJournal,
+  fence : CodebuddyActorCheckpoint, conn_id : Int, actor : station_sessions::SessionActor, acp : station_drivers::AcpTurnGuard,
+  has_pending_card : Bool, runner_eof : Bool, format_number : (Double) -> String,
+) -> Result[CodebuddyTerminalCommit, sql_db::SqlError] {
+  if t.autocommit() || key != fence.session_key || conn_id != fence.conn_id || turn.length() == 0 { return Err(codebuddy_receipt_error("invalid CodeBuddy terminal owner")) }
+  match codebuddy_input_owner_in_tx(t, key, profile, fence.session_id) { Ok(_) => (), Err(e) => return Err(e) }
+  let digest = match codebuddy_receipt_digest(journal, fence.transcript, fence.session_id, fence.runner, format_number) { Ok(value) => value, Err(e) => return Err(e) }
+  let old = match codebuddy_live_load_in_tx(t, key, fence.transcript, fence.session_id, fence.runner, format_number) { Ok(value) => value, Err(e) => return Err(e) }
+  match codebuddy_terminal_table(t) { Ok(_) => (), Err(e) => return Err(e) }
+  if old.journal.revision == journal.revision {
+    if old.receipt_digest != digest || codebuddy_live_checkpoint_raw(journal, format_number) != codebuddy_journal_encode(old.journal, format_number) {
+      return Err(codebuddy_receipt_error("CodeBuddy terminal replay changed"))
+    }
+    let record = match codebuddy_terminal_read(t, key, fence.runner, journal, digest, old, turn) { Ok(value) => value, Err(e) => return Err(e) }
+    return Ok(CodebuddyTerminalCommit::{ receipt: CodebuddyReceiptResult::AlreadyApplied, record: record, stored: old })
+  }
+  let expected_fingerprint = crypto::sha256_hex(codebuddy_journal_encode(old.journal, format_number).to_bytes())
+  if fence.revision != old.journal.revision || fence.fingerprint != expected_fingerprint ||
+  !(acp.stop.kind is station_drivers::RuntimeKind::Codebuddy) || !acp.stop.busy || acp.stop.closed ||
+  acp.stop.is_stop_asked() || acp.stop.kill_requested || acp.stalled {
+    return Err(codebuddy_receipt_error("CodeBuddy terminal actor is not recovered"))
+  }
+  let calls = match codebuddy_actor_open_calls(old.journal.checkpoint, fence.prompt_id) { Ok(value) => value, Err(e) => return Err(codebuddy_receipt_error(e)) }
+  if calls.length() != actor.open_tools.length() || calls.length() != acp.open_calls.length() { return Err(codebuddy_receipt_error("CodeBuddy terminal tool state changed")) }
+  for i in 0..<calls.length() {
+    if calls[i] != actor.open_tools[i] || calls[i] != acp.open_calls[i] { return Err(codebuddy_receipt_error("CodeBuddy terminal tool state changed")) }
+  }
+  let plan = match codebuddy_terminal_plan(old, journal, fence, conn_id, actor, has_pending_card, runner_eof, format_number) { Ok(value) => value, Err(e) => return Err(codebuddy_receipt_error(e)) }
+  let declared = match (plan.outcome, plan.decision) {
+    ("completed", Some(station_sessions::TurnEndAction::Finish(value))) => value
+    _ => return Err(codebuddy_receipt_error("CodeBuddy terminal action requires recovery"))
+  }
+  let (decl, need, seconds, wait_for, watch) = turn_declared_fields(declared)
+  let name = match decl { Some(value) => value, None => return Err(codebuddy_receipt_error("CodeBuddy turn has no declared state")) }
+  let body = match journal.delivery { Some(value) => match codebuddy_json_parse_unique(value.body) { Ok(body) => body, Err(e) => return Err(codebuddy_receipt_error(e)) }, None => return Err(codebuddy_receipt_error("CodeBuddy terminal delivery is missing")) }
+  let at = match codebuddy_journal_nonnegative(body.get("time")) { Some(value) => value, None => return Err(codebuddy_receipt_error("invalid CodeBuddy terminal time")) }
+  let record = base_codec::json_obj([
+    ("version", base_codec::json_str("1")), ("turn", base_codec::json_str(turn)), ("at", sql_db::int64_to_json(at)),
+    ("declared", base_codec::json_str(name)), ("need", match need { Some(value) => base_codec::json_str(value), None => base_codec::json_null() }),
+    ("wait_seconds", match seconds { Some(value) => base_codec::json_int(value), None => base_codec::json_null() }),
+    ("wait_for", match wait_for { Some(value) => base_codec::json_str(value), None => base_codec::json_null() }),
+    ("wait_watch", match watch { Some(value) => base_codec::json_int(if value { 1 } else { 0 }), None => base_codec::json_null() }),
+  ])
+  let raw_result = base_codec::json_stringify(record)
+  if raw_result.to_bytes().length() > CODEBUDDY_COMMIT_BYTES { return Err(codebuddy_receipt_error("CodeBuddy terminal record exceeds limit")) }
+  let snapshot = plan.snapshot.encode(format_number)
+  let messages = match codebuddy_live_messages_json(plan.messages, format_number) { Ok(value) => value, Err(e) => return Err(codebuddy_receipt_error(e)) }
+  let raw_journal = codebuddy_live_checkpoint_raw(journal, format_number)
+  let snapshot_digest = codebuddy_live_snapshot_digest(journal, digest, snapshot, messages, format_number)
+  let audit = codebuddy_terminal_digest(key, fence.runner, journal.revision, digest, snapshot_digest, raw_result)
+  let applied = match codebuddy_apply_delivery_in_tx(t, key, fence.transcript, fence.session_id, fence.runner, journal, format_number, fn(tx) {
+    match tx.first("SELECT id FROM turns WHERE session_key = ?1 AND ended_at IS NULL AND id != ?2 LIMIT 1", [base_codec::json_str(key), base_codec::json_str(turn)]) {
+      Ok(None) => (), Ok(Some(_)) => return Err(codebuddy_receipt_error("another CodeBuddy turn is active")), Err(e) => return Err(e)
+    }
+    match tx.run("UPDATE turns SET ended_at = ?3, outcome = 'completed', detail = NULL, declared = ?4, need = ?5, wait_seconds = ?6, wait_for = ?7, wait_watch = ?8 WHERE id = ?1 AND session_key = ?2 AND ended_at IS NULL",
+      [base_codec::json_str(turn), base_codec::json_str(key), sql_db::int64_to_json(at), codebuddy_terminal_field(record, "declared"), codebuddy_terminal_field(record, "need"), codebuddy_terminal_field(record, "wait_seconds"), codebuddy_terminal_field(record, "wait_for"), codebuddy_terminal_field(record, "wait_watch")]) {
+      Ok(1) => (), Ok(_) => return Err(codebuddy_receipt_error("CodeBuddy turn was not ended")), Err(e) => return Err(e)
+    }
+    match tx.run("UPDATE sessions SET running = 0, last_active_at = ?2 WHERE key = ?1 AND running = 1", [base_codec::json_str(key), sql_db::int64_to_json(at)]) {
+      Ok(1) => (), Ok(_) => return Err(codebuddy_receipt_error("CodeBuddy session was not ended")), Err(e) => return Err(e)
+    }
+    match tx.run("UPDATE codebuddy_live_snapshots SET revision = ?1, receipt_digest = ?2, snapshot_digest = ?3, journal = ?4, snapshot = ?5, messages = ?6 WHERE session_key = ?7 AND runner_instance = ?8 AND revision = ?9 AND receipt_digest = ?10",
+      [base_codec::json_str(journal.revision.to_string()), base_codec::json_str(digest), base_codec::json_str(snapshot_digest), base_codec::json_str(raw_journal), base_codec::json_str(snapshot), base_codec::json_str(messages), base_codec::json_str(key), base_codec::json_str(fence.runner), base_codec::json_str(old.journal.revision.to_string()), base_codec::json_str(old.receipt_digest)]) {
+      Ok(1) => (), Ok(_) => return Err(codebuddy_receipt_error("CodeBuddy terminal snapshot was not saved")), Err(e) => return Err(e)
+    }
+    match tx.run("INSERT INTO codebuddy_terminal_receipts (session_key, runner_instance, revision, receipt_digest, snapshot_digest, result, digest) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT(session_key) DO UPDATE SET runner_instance = excluded.runner_instance, revision = excluded.revision, receipt_digest = excluded.receipt_digest, snapshot_digest = excluded.snapshot_digest, result = excluded.result, digest = excluded.digest",
+      [base_codec::json_str(key), base_codec::json_str(fence.runner), base_codec::json_str(journal.revision.to_string()), base_codec::json_str(digest), base_codec::json_str(snapshot_digest), base_codec::json_str(raw_result), base_codec::json_str(audit)]) {
+      Ok(1) => (), Ok(_) => return Err(codebuddy_receipt_error("CodeBuddy terminal receipt was not saved")), Err(e) => return Err(e)
+    }
+    match codebuddy_input_owner_in_tx(tx, key, profile, fence.session_id) { Ok(_) => (), Err(e) => return Err(e) }
+    match codebuddy_live_snapshot_matches(tx, key, journal, digest, snapshot, messages, format_number) { Ok(true) => (), Ok(false) => return Err(codebuddy_receipt_error("CodeBuddy terminal snapshot changed")), Err(e) => return Err(e) }
+    match codebuddy_terminal_db_matches(tx, key, turn, record) { Ok(true) => (), Ok(false) => return Err(codebuddy_receipt_error("CodeBuddy terminal effects changed")), Err(e) => return Err(e) }
+    let row = match tx.first("SELECT digest FROM codebuddy_terminal_receipts WHERE session_key = ?1 AND runner_instance = ?2 AND revision = ?3 AND receipt_digest = ?4 AND snapshot_digest = ?5 AND result = ?6 LIMIT 1",
+      [base_codec::json_str(key), base_codec::json_str(fence.runner), base_codec::json_str(journal.revision.to_string()), base_codec::json_str(digest), base_codec::json_str(snapshot_digest), base_codec::json_str(raw_result)]) {
+      Ok(Some(value)) => value, Ok(None) => return Err(codebuddy_receipt_error("CodeBuddy terminal receipt changed")), Err(e) => return Err(e)
+    }
+    match row.get("digest") { Some(base_codec::Json::Str(value)) if value == audit => (), _ => return Err(codebuddy_receipt_error("CodeBuddy terminal receipt changed")) }
+    Ok(())
+  }) { Ok(value) => value, Err(e) => return Err(e) }
+  if !(applied is CodebuddyReceiptResult::Applied) { return Err(codebuddy_receipt_error("unexpected CodeBuddy terminal replay")) }
+  match codebuddy_input_owner_in_tx(t, key, profile, fence.session_id) { Ok(_) => (), Err(e) => return Err(e) }
+  let saved = match codebuddy_live_load_in_tx(t, key, fence.transcript, fence.session_id, fence.runner, format_number) { Ok(value) => value, Err(e) => return Err(e) }
+  let checked = match codebuddy_terminal_read(t, key, fence.runner, journal, digest, saved, turn) { Ok(value) => value, Err(e) => return Err(e) }
+  Ok(CodebuddyTerminalCommit::{ receipt: applied, record: checked, stored: saved })
+}
