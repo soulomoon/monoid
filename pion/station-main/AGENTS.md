@@ -14,7 +14,8 @@ Standalone sibling Pion workspace (`pion.toml`) for the full Pion station binary
 - CodeBuddy carry recovery holds prompts when receipt checks fail, token states are mixed or missing, or a legacy snapshot has neither tokens nor a carry receipt.
 - CodeBuddy carry recovery holds the actor and queues newer input until earlier carries are known; transient store errors retry with bounded backoff. Before enabling it, persist work received during the hold across another handover and reconcile runner writes that predate the hold.
 - CodeBuddy handover preserves malformed delivery tokens and holds the affected session. A Node successor must not take that held input until it can preserve the same evidence.
-- Live-runner intake reads disk before persisting early launcher state, refuses conflicting CodeBuddy carries and acknowledgements, and deduplicates identical acknowledgements. Reconcile the other handover fields across both sources before enabling CodeBuddy handover.
+- Live-runner intake reads disk before persisting early launcher state and refuses conflicting CodeBuddy carries, acknowledgements, end-turns, and stop-marker owners. Resolve stale or incomplete snapshots before enabling CodeBuddy handover.
+- The JSON parser folds duplicate keys before intake validation. Reject ambiguous raw handover JSON before enabling CodeBuddy handover.
 - Legacy pending acknowledgements check the session runtime and hold CodeBuddy or unknown sessions: socket completion is not an input receipt. The live socket completion path still clears carry IDs before confirmation; before enabling CodeBuddy, replace it with receipt-backed handling, including inputs without delivery metadata.
 - Carry recovery verifies each prompt's runtime against its session in the store, holding unknown or mismatched identities and retrying transient lookup errors.
 - CodeBuddy receipt helpers can commit a database effect and its event identity in one transaction. They do not restore in-memory actor state or deliver external notifications.
@@ -86,6 +87,7 @@ The host authorizes each credential exchange against the current workspace and s
 - `python3 pion/station-main/scripts/test-codebuddy-journal.py /tmp/stillfail-station-pion-linux-x64`
 - `python3 pion/station-main/scripts/test-codebuddy-journal-worker.py /tmp/stillfail-station-pion-linux-x64`
 - `python3 pion/station-main/scripts/test-codebuddy-worker-process.py /tmp/stillfail-station-pion-linux-x64`
+- `/tmp/stillfail-station-pion-linux-x64 --smoke-live-runner-handover-file <empty-test-directory>`
 - `python3 pion/station-main/scripts/test-codebuddy-receipts.py /tmp/stillfail-station-pion-linux-x64`
 - `python3 pion/station-main/scripts/test-codebuddy-input-control.py /tmp/stillfail-station-pion-linux-x64 /path/to/stillfail-runner`
 - `python3 pion/station-main/scripts/test-codebuddy-carry-runtime.py /tmp/stillfail-station-pion-linux-x64`
