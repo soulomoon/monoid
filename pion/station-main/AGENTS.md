@@ -10,6 +10,7 @@ Standalone sibling Pion workspace (`pion.toml`) for the full Pion station binary
 - The CodeBuddy output gate stages parser state and visible events until the matching worker revision is durable; it is not yet wired into the station or its runner acknowledgements.
 - A CodeBuddy journal retains one pending delivery after the transcript is durable. The output gate and worker controller block later work until it is confirmed; the station receiver must first apply it idempotently, and is not wired yet.
 - A CodeBuddy input delivery retains the exact validated ACP frame. Replay those bytes without rebuilding the prompt or its instructions.
+- CodeBuddy runtime prompts wrap the session's station instructions, while the history retains the unwrapped text. CodeBuddy does not steer: new follow-ups wait for the next turn. Reconcile any legacy in-flight `pending_steers` before enabling the engine.
 - Preflight CodeBuddy input delivery tokens and carry IDs under exclusive session ownership. Commit their SQLite changes with the delivery receipt. Keep carry receipts until the session is deleted.
 - CodeBuddy carry recovery holds prompts when receipt checks fail, token states are mixed or missing, or a legacy snapshot has neither tokens nor a carry receipt.
 - CodeBuddy carry recovery holds the actor and queues newer input until earlier carries are known; transient store errors retry with bounded backoff. Before enabling it, persist work received during the hold across another handover and reconcile runner writes that predate the hold.
